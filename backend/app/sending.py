@@ -1,0 +1,276 @@
+"""Отправка через HTTP API: проверки → письмо в журнал → передача в KumoMTA (inject).
+
+Одно письмо = один получатель = одна строка messages. Сырое письмо (RFC 822) храним сжатым
+в message_bodies: если MTA недоступен, задача inject_message передаст его позже.
+DKIM-подпись, envelope-from (bounce-домен) и выбор IP делает KumoMTA — см. mta/policy/init.lua.
+"""
+import base64
+import json
+import logging
+import secrets
+import urllib.error
+import urllib.request
+import zlib
+from email.message import EmailMessage
+from email.policy import SMTP as SMTP_POLICY
+from email.utils import format_datetime, formataddr
+from datetime import datetime, timezone
+
+from psycopg.types.json import Jsonb
+
+from app.config import settings
+from app.credentials import STREAMS
+from app.db import pool
+from app.domains import verified_domains
+from app.errors import DomainError
+
+log = logging.getLogger("app.sending")
+MAX_RECIPIENTS = 50
+MAX_SIZE = 10 * 1024 * 1024
+
+
+def new_public_id() -> str:
+    return "msg_" + secrets.token_hex(16)
+
+
+def _domain_of(email: str) -> str:
+    return email.rsplit("@", 1)[-1].lower() if "@" in email else ""
+
+
+def _clean_header(value: str) -> str:
+    return " ".join(value.replace("\r", " ").replace("\n", " ").split())
+
+
+def build_mime(*, public_id: str, org_id: int, stream: str, from_email: str, from_name: str,
+               to_email: str, to_name: str, subject: str, html: str, text: str, reply_to: str,
+               headers: dict[str, str], unsubscribe_url: str) -> bytes:
+    msg = EmailMessage()
+    msg["From"] = formataddr((_clean_header(from_name), from_email)) if from_name else from_email
+    msg["To"] = formataddr((_clean_header(to_name), to_email)) if to_name else to_email
+    msg["Subject"] = _clean_header(subject)
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
+    msg["Message-ID"] = f"<{public_id.removeprefix('msg_')}@{_domain_of(from_email)}>"
+    if reply_to:
+        msg["Reply-To"] = reply_to
+    if unsubscribe_url:
+        msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"
+        msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    for name, value in headers.items():
+        msg[name] = _clean_header(value)
+    # служебные заголовки: X-Pochtar-Id остаётся в письме, Org/Stream KumoMTA вырезает
+    msg["X-Pochtar-Id"] = public_id
+    msg["X-Pochtar-Org"] = str(org_id)
+    msg["X-Pochtar-Stream"] = stream
+    if text:
+        msg.set_content(text)
+        if html:
+            msg.add_alternative(html, subtype="html")
+    else:
+        msg.set_content(html or " ", subtype="html")
+    return msg.as_bytes(policy=SMTP_POLICY)
+
+
+_RESERVED = {"from", "to", "cc", "bcc", "subject", "date", "message-id", "reply-to", "sender",
+             "return-path", "dkim-signature", "received", "content-type", "content-transfer-encoding",
+             "mime-version", "list-unsubscribe", "list-unsubscribe-post"}
+
+
+def _check_custom_headers(headers: dict[str, str]) -> None:
+    for name in headers:
+        low = name.lower()
+        if low in _RESERVED or low.startswith("x-pochtar") or not name.replace("-", "").isalnum():
+            raise DomainError("bad_header", 422)
+
+
+def _check_limits(conn, org_id: int, count: int) -> None:
+    org = conn.execute("SELECT status, daily_limit FROM organizations WHERE id = %s", (org_id,)).fetchone()
+    if org is None or org["status"] != "active":
+        raise DomainError("org_paused", 403)
+    sent = conn.execute("SELECT COUNT(*)::int AS n FROM messages WHERE org_id = %s AND created_at > NOW() - INTERVAL '1 day'",
+                        (org_id,)).fetchone()["n"]
+    if sent + count > org["daily_limit"]:
+        raise DomainError("daily_limit", 429)
+
+
+def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str = "api") -> list[dict]:
+    """auth — результат verify_api_key (или собранный админкой для тестового письма).
+    data — проверенное pydantic-тело (dict). Возвращает [{id, to, status}] по получателям."""
+    org_id = auth["org_id"]
+    stream = data.get("stream") or auth["stream"]
+    if stream not in STREAMS:
+        raise DomainError("bad_stream", 422)
+    if auth.get("stream") and stream != auth["stream"]:
+        raise DomainError("stream_mismatch", 403)   # ключ потока «transactional» не шлёт массовые и наоборот
+
+    from_email = data["from"]["email"].strip()
+    from_domain = _domain_of(from_email)
+    if from_domain not in verified_domains(org_id):
+        raise DomainError("domain_not_verified", 422)
+    if auth.get("allowed_domains") and from_domain not in auth["allowed_domains"]:
+        raise DomainError("domain_not_allowed", 403)
+    if not data.get("html") and not data.get("text"):
+        raise DomainError("empty_body", 422)
+
+    recipients = data["to"]
+    if not 1 <= len(recipients) <= MAX_RECIPIENTS:
+        raise DomainError("too_many_recipients", 422)
+    headers = data.get("headers") or {}
+    _check_custom_headers(headers)
+    tags = [t.strip()[:64] for t in (data.get("tags") or []) if t.strip()][:10]
+    metadata = data.get("metadata") or {}
+    idem = idempotency_key.strip()[:200]
+
+    results, to_inject = [], []
+    with pool.connection() as conn, conn.transaction():
+        if idem:
+            existing = conn.execute(
+                """SELECT public_id, to_email, status FROM messages WHERE org_id = %s AND idempotency_key = %s
+                   AND created_at > NOW() - INTERVAL '24 hours' ORDER BY id""",
+                (org_id, idem),
+            ).fetchall()
+            if existing:
+                return [{"id": r["public_id"], "to": r["to_email"], "status": r["status"]} for r in existing]
+        _check_limits(conn, org_id, len(recipients))
+        for rcpt in recipients:
+            to_email = rcpt["email"].strip()
+            public_id = new_public_id()
+            raw = build_mime(public_id=public_id, org_id=org_id, stream=stream, from_email=from_email,
+                             from_name=data["from"].get("name") or "", to_email=to_email,
+                             to_name=rcpt.get("name") or "", subject=data["subject"], html=data.get("html") or "",
+                             text=data.get("text") or "", reply_to=data.get("reply_to") or "", headers=headers,
+                             unsubscribe_url=data.get("unsubscribe_url") or "")
+            if len(raw) > MAX_SIZE:
+                raise DomainError("too_large", 413)
+            row = conn.execute(
+                """INSERT INTO messages (public_id, org_id, stream, source, api_key_id, idempotency_key, from_email,
+                          from_domain, to_email, to_domain, subject, tags, metadata, size_bytes)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                (public_id, org_id, stream, source, auth.get("api_key_id"), idem, from_email, from_domain,
+                 to_email, _domain_of(to_email), _clean_header(data["subject"])[:500], tags, Jsonb(metadata), len(raw)),
+            ).fetchone()
+            conn.execute("INSERT INTO message_bodies (message_id, raw) VALUES (%s, %s)", (row["id"], zlib.compress(raw)))
+            conn.execute("INSERT INTO message_events (message_id, org_id, type) VALUES (%s, %s, 'accepted')",
+                         (row["id"], org_id))
+            to_inject.append(row["id"])
+            results.append({"id": public_id, "to": to_email, "status": "queued"})
+
+    for message_id in to_inject:
+        if not inject(message_id):
+            from app.jobs import enqueue
+            enqueue("inject_message", {"message_id": message_id}, org_id=org_id, priority=1,
+                    dedupe_key=f"inject:{message_id}")
+    return results
+
+
+# ---------- Передача в KumoMTA ----------
+
+def _mta_nodes() -> list[dict]:
+    with pool.connection() as conn:
+        nodes = conn.execute(
+            "SELECT name, api_url FROM mta_nodes WHERE enabled ORDER BY last_seen_at DESC NULLS LAST, id").fetchall()
+    if not nodes and settings.mta_api_url:
+        nodes = [{"name": "default", "api_url": settings.mta_api_url}]
+    return nodes
+
+
+def _post_inject(api_url: str, envelope_sender: str, recipient: str, raw: bytes) -> dict:
+    body = json.dumps({
+        "envelope_sender": envelope_sender,
+        "content": raw.decode("utf-8", "replace"),   # MIME уже в 7bit: base64/QP и RFC 2047
+        "recipients": [{"email": recipient}],
+    }).encode()
+    token = base64.b64encode(f"pochtar:{settings.mta_secret}".encode()).decode()
+    req = urllib.request.Request(f"{api_url.rstrip('/')}/api/inject/v1", data=body, method="POST",
+                                 headers={"Content-Type": "application/json", "Authorization": f"Basic {token}"})
+    with urllib.request.urlopen(req, timeout=15) as resp:  # noqa: S310 — адрес из нашей БД/env
+        return json.loads(resp.read() or b"{}")
+
+
+def inject(message_id: int) -> bool:
+    """True — письмо в очереди MTA (или уже было передано). False — повторить позже."""
+    with pool.connection() as conn:
+        row = conn.execute(
+            """SELECT m.id, m.org_id, m.to_email, m.from_domain, m.injected_at, d.bounce_host, b.raw
+               FROM messages m JOIN message_bodies b ON b.message_id = m.id
+               LEFT JOIN sending_domains d ON lower(d.domain) = m.from_domain
+               WHERE m.id = %s""",
+            (message_id,),
+        ).fetchone()
+    if row is None:
+        raise DomainError("not_found")
+    if row["injected_at"] is not None:
+        return True
+    raw = zlib.decompress(row["raw"])
+    sender = f"bounce@{row['bounce_host'] or row['from_domain']}"
+    for node in _mta_nodes():
+        try:
+            res = _post_inject(node["api_url"], sender, row["to_email"], raw)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            log.warning("inject %s через %s: %s", message_id, node["name"], exc)
+            continue
+        if res.get("success_count", 0) >= 1:
+            with pool.connection() as conn:
+                conn.execute("UPDATE messages SET injected_at = NOW(), mta_node = %s, updated_at = NOW() WHERE id = %s",
+                             (node["name"], message_id))
+            return True
+        log.warning("inject %s отклонён %s: %s", message_id, node["name"], res.get("errors"))
+        _mark_failed(message_id, row["org_id"], "; ".join(map(str, res.get("errors") or []))[:500] or "rejected by MTA")
+        return True
+    return False
+
+
+def _mark_failed(message_id: int, org_id: int, reason: str) -> None:
+    with pool.connection() as conn:
+        conn.execute("UPDATE messages SET status = 'failed', last_response = %s, updated_at = NOW() WHERE id = %s",
+                     (reason, message_id))
+        conn.execute("INSERT INTO message_events (message_id, org_id, type, response) VALUES (%s, %s, 'failed', %s)",
+                     (message_id, org_id, reason))
+
+
+def inject_job(job: dict) -> dict:
+    """Задача воркера: MTA был недоступен — пробуем снова (ретраи и экспонента — в jobs.fail)."""
+    message_id = job["payload"]["message_id"]
+    if inject(message_id):
+        return {"ok": True}
+    if job["attempts"] >= job["max_attempts"]:
+        with pool.connection() as conn:
+            org = conn.execute("SELECT org_id FROM messages WHERE id = %s", (message_id,)).fetchone()
+        if org:
+            _mark_failed(message_id, org["org_id"], "MTA недоступен")
+    raise DomainError("mta_unavailable")
+
+
+# ---------- Журнал ----------
+
+def list_messages(org_id: int | None = None, q: str = "", status: str = "", limit: int = 100,
+                  before_id: int | None = None) -> list[dict]:
+    q = q.strip()
+    with pool.connection() as conn:
+        return conn.execute(
+            """SELECT m.id, m.public_id, m.org_id, o.name AS org_name, m.stream, m.source, m.from_email, m.to_email,
+                      m.subject, m.tags, m.status, m.last_response, m.egress, m.attempts, m.created_at, m.updated_at
+               FROM messages m JOIN organizations o ON o.id = m.org_id
+               WHERE (%(org)s::bigint IS NULL OR m.org_id = %(org)s)
+                 AND (%(status)s = '' OR m.status = %(status)s)
+                 AND (%(before)s::bigint IS NULL OR m.id < %(before)s)
+                 AND (%(q)s = '' OR lower(m.to_email) = lower(%(q)s) OR m.public_id = %(q)s
+                      OR m.subject ILIKE '%%' || %(q)s || '%%' OR %(q)s = ANY (m.tags))
+               ORDER BY m.id DESC LIMIT %(limit)s""",
+            {"org": org_id, "status": status, "before": before_id, "q": q, "limit": min(limit, 500)},
+        ).fetchall()
+
+
+def get_message(public_id: str, org_id: int | None = None) -> dict:
+    with pool.connection() as conn:
+        msg = conn.execute(
+            """SELECT m.*, o.name AS org_name FROM messages m JOIN organizations o ON o.id = m.org_id
+               WHERE m.public_id = %s AND (%s::bigint IS NULL OR m.org_id = %s)""",
+            (public_id, org_id, org_id),
+        ).fetchone()
+        if msg is None:
+            raise DomainError("not_found", 404)
+        events = conn.execute(
+            "SELECT type, response, smtp_code, egress, peer, details, occurred_at FROM message_events "
+            "WHERE message_id = %s ORDER BY occurred_at, id", (msg["id"],)).fetchall()
+    return {**msg, "events": events}
+

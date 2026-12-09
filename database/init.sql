@@ -1,0 +1,274 @@
+-- Идемпотентно: initdb при первом старте и ensure_schema() при каждом старте backend.
+-- CREATE TABLE — целевая форма; ALTER ADD COLUMN IF NOT EXISTS — апгрейд живых баз.
+-- Таблицы добавляются по этапам — модель данных в docs/plan.md.
+
+-- ---------- Пользователи и организации ----------
+CREATE TABLE IF NOT EXISTS users (
+    id               BIGSERIAL PRIMARY KEY,
+    email            TEXT NOT NULL,
+    password_hash    TEXT NOT NULL DEFAULT '',     -- salt$scrypt
+    email_verified_at TIMESTAMPTZ,
+    totp_secret_enc  TEXT NOT NULL DEFAULT '',     -- 2FA: секрет TOTP, зашифрован Fernet
+    totp_enabled_at  TIMESTAMPTZ,
+    session_mark     TEXT NOT NULL DEFAULT '',     -- смена = выход со всех устройств
+    blocked_at       TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email ON users (lower(email));
+
+CREATE TABLE IF NOT EXISTS organizations (
+    id          BIGSERIAL PRIMARY KEY,
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'review',   -- review | active | paused | blocked
+    paused_reason TEXT NOT NULL DEFAULT '',
+    daily_limit INT NOT NULL DEFAULT 1000,        -- лимит писем в сутки, растёт после проверки
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS org_members (
+    org_id     BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    user_id    BIGINT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+    role       TEXT NOT NULL DEFAULT 'member',    -- owner | admin | developer | viewer
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (org_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members (user_id);
+
+-- ---------- Настройки платформы (редактируются в админке) ----------
+CREATE TABLE IF NOT EXISTS app_settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO app_settings (key, value) VALUES ('registration_open', '0') ON CONFLICT (key) DO NOTHING;
+
+-- ---------- Журнал действий админов ----------
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id         BIGSERIAL PRIMARY KEY,
+    actor      TEXT NOT NULL DEFAULT 'admin',
+    action     TEXT NOT NULL,
+    target     TEXT NOT NULL DEFAULT '',
+    details    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    ip         TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit (created_at DESC);
+
+-- ---------- Тревоги в Telegram ----------
+CREATE TABLE IF NOT EXISTS telegram_recipients (
+    id         BIGSERIAL PRIMARY KEY,
+    chat_id    TEXT NOT NULL UNIQUE,
+    name       TEXT NOT NULL DEFAULT '',
+    enabled    BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id          BIGSERIAL PRIMARY KEY,
+    level       TEXT NOT NULL DEFAULT 'warning',  -- info | warning | critical
+    kind        TEXT NOT NULL,                    -- ip_blocked, blacklisted, inbox_drop, client_paused ...
+    dedupe_key  TEXT NOT NULL DEFAULT '',         -- одна открытая тревога на ключ
+    text        TEXT NOT NULL,
+    sent_at     TIMESTAMPTZ,
+    resolved_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_alerts_open ON alerts (dedupe_key)
+    WHERE dedupe_key <> '' AND resolved_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_alerts_unsent ON alerts (created_at) WHERE sent_at IS NULL;
+
+-- ---------- Очередь задач воркера ----------
+CREATE TABLE IF NOT EXISTS jobs (
+    id           BIGSERIAL PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    org_id       BIGINT,
+    status       TEXT NOT NULL DEFAULT 'queued',  -- queued | running | done | error
+    priority     SMALLINT NOT NULL DEFAULT 5,     -- меньше = раньше
+    attempts     INT NOT NULL DEFAULT 0,
+    max_attempts INT NOT NULL DEFAULT 5,
+    run_after    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    locked_by    TEXT NOT NULL DEFAULT '',
+    heartbeat_at TIMESTAMPTZ,
+    progress     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result       JSONB,
+    error_code   TEXT NOT NULL DEFAULT '',
+    error        TEXT NOT NULL DEFAULT '',
+    dedupe_key   TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at   TIMESTAMPTZ,
+    finished_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs (priority, run_after, id) WHERE status = 'queued';
+CREATE INDEX IF NOT EXISTS idx_jobs_running ON jobs (heartbeat_at) WHERE status = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_dedupe ON jobs (dedupe_key)
+    WHERE dedupe_key IS NOT NULL AND status IN ('queued', 'running');
+
+CREATE TABLE IF NOT EXISTS job_schedules (
+    name        TEXT PRIMARY KEY,
+    last_run_at TIMESTAMPTZ NOT NULL
+);
+
+-- =====================================================================
+-- Этап 1. Ядро отправки
+-- =====================================================================
+
+-- ---------- Домены отправки и DKIM ----------
+CREATE TABLE IF NOT EXISTS sending_domains (
+    id           BIGSERIAL PRIMARY KEY,
+    org_id       BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    domain       TEXT NOT NULL,                     -- brand.ru (адрес отправителя no-reply@brand.ru)
+    bounce_host  TEXT NOT NULL DEFAULT '',          -- bounce.brand.ru → CNAME на bounce-домен платформы
+    status       TEXT NOT NULL DEFAULT 'pending',   -- pending | verified | failed
+    checks       JSONB NOT NULL DEFAULT '{}'::jsonb, -- {dkim:{ok,found}, return_path:{...}, spf:{...}, dmarc:{...}}
+    checked_at   TIMESTAMPTZ,
+    verified_at  TIMESTAMPTZ,
+    manual_verified BOOLEAN NOT NULL DEFAULT FALSE,  -- админ подтвердил вручную (журнал действий)
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sending_domains_domain ON sending_domains (lower(domain));
+CREATE INDEX IF NOT EXISTS idx_sending_domains_org ON sending_domains (org_id);
+
+CREATE TABLE IF NOT EXISTS dkim_keys (
+    id              BIGSERIAL PRIMARY KEY,
+    domain_id       BIGINT NOT NULL REFERENCES sending_domains (id) ON DELETE CASCADE,
+    selector        TEXT NOT NULL,                  -- pch202612
+    private_key_enc TEXT NOT NULL,                  -- PEM, зашифрован Fernet
+    public_key      TEXT NOT NULL,                  -- base64 для TXT p=
+    status          TEXT NOT NULL DEFAULT 'active', -- active | next | retired (ротация)
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dkim_keys_selector ON dkim_keys (domain_id, selector);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dkim_keys_active ON dkim_keys (domain_id) WHERE status = 'active';
+
+-- ---------- Доступы: SMTP-учётки и ключи API (храним только хэши) ----------
+CREATE TABLE IF NOT EXISTS smtp_credentials (
+    id              BIGSERIAL PRIMARY KEY,
+    org_id          BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    name            TEXT NOT NULL DEFAULT '',
+    username        TEXT NOT NULL,
+    secret_hash     TEXT NOT NULL,                  -- sha256 от сгенерированного пароля
+    stream          TEXT NOT NULL DEFAULT 'transactional', -- transactional | bulk
+    allowed_domains TEXT[] NOT NULL DEFAULT '{}',   -- пусто — любые проверенные домены клиента
+    last_used_at    TIMESTAMPTZ,
+    last_ip         TEXT NOT NULL DEFAULT '',
+    disabled_at     TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_smtp_credentials_username ON smtp_credentials (lower(username));
+CREATE INDEX IF NOT EXISTS idx_smtp_credentials_org ON smtp_credentials (org_id);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id              BIGSERIAL PRIMARY KEY,
+    org_id          BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    name            TEXT NOT NULL DEFAULT '',
+    prefix          TEXT NOT NULL,                  -- видимая часть ключа, по ней ищем
+    secret_hash     TEXT NOT NULL,                  -- sha256 полного ключа
+    stream          TEXT NOT NULL DEFAULT 'transactional',
+    scopes          TEXT[] NOT NULL DEFAULT '{send}', -- send | read | manage
+    allowed_domains TEXT[] NOT NULL DEFAULT '{}',
+    last_used_at    TIMESTAMPTZ,
+    last_ip         TEXT NOT NULL DEFAULT '',
+    revoked_at      TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_api_keys_prefix ON api_keys (prefix);
+CREATE INDEX IF NOT EXISTS idx_api_keys_org ON api_keys (org_id);
+
+-- ---------- Письма и события ----------
+-- Одна строка = одно письмо одному получателю. Разбивка по месяцам — когда объём вырастет (этап 2+).
+CREATE TABLE IF NOT EXISTS messages (
+    id              BIGSERIAL PRIMARY KEY,
+    public_id       TEXT NOT NULL,                  -- msg_… — отдаём клиенту
+    org_id          BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    stream          TEXT NOT NULL DEFAULT 'transactional',
+    source          TEXT NOT NULL DEFAULT 'api',    -- api | smtp | test
+    api_key_id      BIGINT,
+    smtp_credential_id BIGINT,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    from_email      TEXT NOT NULL DEFAULT '',
+    from_domain     TEXT NOT NULL DEFAULT '',
+    to_email        TEXT NOT NULL,
+    to_domain       TEXT NOT NULL DEFAULT '',
+    subject         TEXT NOT NULL DEFAULT '',
+    tags            TEXT[] NOT NULL DEFAULT '{}',
+    metadata        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status          TEXT NOT NULL DEFAULT 'queued', -- queued | sent | deferred | delivered | bounced | failed
+    mta_id          TEXT NOT NULL DEFAULT '',       -- id письма в KumoMTA
+    mta_node        TEXT NOT NULL DEFAULT '',
+    egress          TEXT NOT NULL DEFAULT '',       -- через какой выход ушло (IP / маршрут)
+    attempts        INT NOT NULL DEFAULT 0,
+    last_response   TEXT NOT NULL DEFAULT '',
+    bounce_class    TEXT NOT NULL DEFAULT '',
+    size_bytes      INT NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    injected_at     TIMESTAMPTZ,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_public ON messages (public_id);
+CREATE INDEX IF NOT EXISTS idx_messages_org_created ON messages (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_org_to ON messages (org_id, lower(to_email));
+CREATE INDEX IF NOT EXISTS idx_messages_mta ON messages (mta_id) WHERE mta_id <> '';
+CREATE INDEX IF NOT EXISTS idx_messages_tags ON messages USING GIN (tags);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_idempotency ON messages (org_id, idempotency_key, lower(to_email))
+    WHERE idempotency_key <> '';
+
+-- Сырое письмо (RFC 822, zlib) — для повторной передачи в MTA и просмотра. Срок хранения — 30 дней.
+CREATE TABLE IF NOT EXISTS message_bodies (
+    message_id BIGINT PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
+    raw        BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS message_events (
+    id          BIGSERIAL PRIMARY KEY,
+    message_id  BIGINT NOT NULL REFERENCES messages (id) ON DELETE CASCADE,
+    org_id      BIGINT NOT NULL,
+    type        TEXT NOT NULL,                      -- accepted | injected | delivered | deferred | bounced | failed ...
+    response    TEXT NOT NULL DEFAULT '',
+    smtp_code   INT,
+    egress      TEXT NOT NULL DEFAULT '',
+    peer        TEXT NOT NULL DEFAULT '',           -- MX получателя
+    details     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_message_events_message ON message_events (message_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_message_events_org ON message_events (org_id, occurred_at DESC);
+
+-- ---------- Почтовые серверы, IP и пулы ----------
+CREATE TABLE IF NOT EXISTS mta_nodes (
+    id           BIGSERIAL PRIMARY KEY,
+    name         TEXT NOT NULL UNIQUE,              -- mta1
+    api_url      TEXT NOT NULL,                     -- https://mta1.pochtar.org:8443 (HTTP-приём KumoMTA)
+    enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+    version      TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ,                       -- последний запрос настроек от узла
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS ip_pools (
+    id          BIGSERIAL PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,               -- transactional | bulk | spare | clients
+    description TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+INSERT INTO ip_pools (name, description) VALUES
+    ('transactional', 'Транзакционные письма: входы, коды, уведомления'),
+    ('bulk', 'Массовые рассылки'),
+    ('spare', 'Запасные IP'),
+    ('clients', 'Сторонние клиенты')
+ON CONFLICT (name) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS ip_addresses (
+    id                BIGSERIAL PRIMARY KEY,
+    node_id           BIGINT REFERENCES mta_nodes (id) ON DELETE SET NULL,
+    ip                TEXT NOT NULL UNIQUE,
+    ptr_name          TEXT NOT NULL DEFAULT '',     -- mta1.pochtar.org — должно совпадать с PTR и EHLO
+    pool_id           BIGINT REFERENCES ip_pools (id) ON DELETE SET NULL,
+    weight            INT NOT NULL DEFAULT 100,     -- доля в пуле (страница «Выходы» — этап 4)
+    status            TEXT NOT NULL DEFAULT 'warmup', -- warmup | active | paused | retired
+    warmup_started_at DATE,
+    ptr_ok            BOOLEAN,                      -- FCrDNS: IP → PTR → тот же IP
+    ptr_checked_at    TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

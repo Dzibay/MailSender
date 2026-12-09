@@ -1,0 +1,94 @@
+name: mailsender
+
+# Ротация логов: без неё json-логи контейнеров за месяцы забивают диск VPS
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+# Веб-часть платформы: кабинет, админка, API, воркер.
+# Почтовые серверы (KumoMTA) живут на ОТДЕЛЬНЫХ машинах со своими IP — см. docs/plan.md.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: ${DB_USER:-mailsender}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required (set in .env)}
+      POSTGRES_DB: ${DB_NAME:-mailsender}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    networks: [internal]
+
+  backend:
+    build: { context: ., dockerfile: backend/Dockerfile }
+    restart: unless-stopped
+    logging: *default-logging
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/api/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+    networks: [internal]
+
+  worker:                     # тот же образ: очередь jobs в Postgres, расписание, тревоги
+    build: { context: ., dockerfile: backend/Dockerfile }
+    command: ["python", "-m", "app.worker_main"]
+    restart: unless-stopped
+    logging: *default-logging
+    env_file: .env
+    environment:
+      DB_HOST: postgres
+    depends_on:
+      postgres: { condition: service_healthy }
+    stop_grace_period: 30s
+    healthcheck: { disable: true }
+    networks: [internal]
+
+  web:                        # фронт: сборка Vue + nginx, всё в frontend/
+    build:
+      context: ./frontend
+      args:
+        VITE_SITE_URL: https://${SITE_ADDRESS}
+    restart: unless-stopped
+    logging: *default-logging
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [internal]
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    ports: ["80:80", "443:443", "443:443/udp"]
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:?SITE_ADDRESS is required (e.g. mail.example.ru)}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web: { condition: service_healthy }
+    networks: [internal]
+
+networks:
+  internal: { driver: bridge }
+
+volumes:
+  postgres_data:
+  caddy_data:
+  caddy_config:

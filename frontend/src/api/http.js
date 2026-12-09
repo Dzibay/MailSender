@@ -1,0 +1,69 @@
+import { clearAdminSession, clearSession, getAdminSession, getSession } from '../composables/useSession'
+
+// Код из backend (detail) → текст для человека. Добавлять сюда при каждом новом DomainError.
+export const ERRORS = {
+  network: 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.',
+  server: 'Что-то пошло не так. Попробуйте позже.',
+  invalid: 'Проверьте заполнение полей.',
+  unauthorized: 'Войдите заново.',
+  forbidden: 'Недостаточно прав.',
+  not_found: 'Не найдено.',
+  too_many: 'Слишком много попыток. Подождите несколько минут.',
+  password: 'Неверный пароль.',
+  admin_off: 'Вход в админку выключен: не задан ADMIN_PASSWORD.',
+  bad_credentials: 'Неверная почта или пароль.',
+  blocked: 'Учётная запись заблокирована.',
+  email_taken: 'Эта почта уже зарегистрирована.',
+  weak_password: 'Пароль слишком короткий — нужно не меньше 10 символов.',
+  registration_closed: 'Регистрация сейчас закрыта. Напишите нам, чтобы получить доступ.',
+  bad_domain: 'Некорректный домен. Пример: brand.ru',
+  domain_taken: 'Этот домен уже добавлен.',
+  bad_stream: 'Поток должен быть transactional или bulk.',
+  stream_mismatch: 'Этот ключ выдан для другого потока.',
+  domain_not_verified: 'Домен отправителя не подтверждён: проверьте DNS-записи.',
+  domain_not_allowed: 'Этому ключу нельзя отправлять с такого домена.',
+  empty_body: 'Нужен текст письма: html или text.',
+  too_many_recipients: 'Слишком много получателей в одном запросе (максимум 50).',
+  too_large: 'Письмо слишком большое.',
+  bad_header: 'Недопустимый заголовок письма.',
+  org_paused: 'Отправка для этого клиента приостановлена.',
+  daily_limit: 'Достигнут дневной лимит писем.',
+  mta_unavailable: 'Почтовый сервер недоступен. Письмо в очереди, отправим позже.',
+}
+
+export class ApiError extends Error {
+  constructor(code, status) {
+    super(code)
+    this.code = code
+    this.status = status
+  }
+}
+
+export const errorText = (error) => ERRORS[error?.code] || ERRORS.server
+
+export async function request(path, options = {}) {
+  const headers = { ...(options.headers || {}) }
+  const isForm = options.body instanceof FormData
+  if (!isForm && !headers['Content-Type']) headers['Content-Type'] = 'application/json'
+  const isAdmin = path.startsWith('/api/admin/')
+  const session = isAdmin ? getAdminSession() : getSession()
+  if (session && headers.Authorization === undefined) headers.Authorization = `Bearer ${session}`
+  let response
+  try {
+    response = await fetch(path, { cache: 'no-store', ...options, headers })
+  } catch {
+    throw new ApiError('network', 0)
+  }
+  const body = await response.json().catch(() => ({}))
+  if (response.status === 401 && session && !path.endsWith('/login')) {
+    if (isAdmin) clearAdminSession()
+    else clearSession()
+  }
+  if (!response.ok) {
+    const code = typeof body.detail === 'string' ? body.detail : response.status === 422 ? 'invalid' : 'server'
+    throw new ApiError(code, response.status)
+  }
+  return body
+}
+
+export const post = (path, payload) => request(path, { method: 'POST', body: JSON.stringify(payload ?? {}) })

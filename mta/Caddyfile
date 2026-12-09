@@ -1,0 +1,19 @@
+# Узел KumoMTA: сертификат на MTA_HOSTNAME (нужен для STARTTLS/SSL) + HTTPS-вход для backend.
+{
+	email {$ACME_EMAIL}
+}
+
+# Сам сайт пустой — блок нужен, чтобы Caddy выпускал и продлевал сертификат по HTTP-01 на порту 80
+{$MTA_HOSTNAME} {
+	respond "Почтарь MTA" 200
+}
+
+# Inject-API KumoMTA (localhost:8000) — только с IP веб-сервера платформы.
+# Пароль (MTA_SECRET) проверяет сам KumoMTA.
+{$MTA_HOSTNAME}:8443 {
+	@backend remote_ip {$BACKEND_IP}
+	handle @backend {
+		reverse_proxy 127.0.0.1:8000
+	}
+	respond 403
+}

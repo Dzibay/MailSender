@@ -1,0 +1,279 @@
+"""Админка владельца платформы: /api/admin/*"""
+from fastapi import APIRouter, Depends, Request
+from pydantic import BaseModel, EmailStr, Field
+
+from app import accounts, audit, credentials, domains, sending
+from app.alerts import raise_alert
+from app.auth import login as admin_login, require_admin
+from app.db import pool
+from app.errors import DomainError
+from app.jobs import queue_stats
+from app.notify import send_to_admins
+
+router = APIRouter()
+protected = APIRouter(dependencies=[Depends(require_admin)])
+
+
+def _ip(request: Request) -> str:
+    return request.client.host if request.client else ""
+
+
+class LoginIn(BaseModel):
+    password: str = Field(min_length=1, max_length=200)
+
+
+class ClientIn(BaseModel):
+    email: EmailStr
+    password: str = Field(min_length=1, max_length=200)
+    org_name: str = Field(min_length=2, max_length=120)
+
+
+class OrgStatusIn(BaseModel):
+    status: str
+    reason: str = Field(default="", max_length=500)
+
+
+@router.post("/login")
+def login(body: LoginIn, request: Request) -> dict:
+    return {"token": admin_login(body.password, _ip(request))}
+
+
+@protected.get("/overview")
+def overview() -> dict:
+    with pool.connection() as conn:
+        counts = conn.execute(
+            """SELECT (SELECT COUNT(*) FROM organizations)::int AS organizations,
+                      (SELECT COUNT(*) FROM users)::int AS users,
+                      (SELECT COUNT(*) FROM alerts WHERE resolved_at IS NULL)::int AS open_alerts"""
+        ).fetchone()
+        alerts = conn.execute(
+            "SELECT id, level, kind, text, sent_at, created_at FROM alerts "
+            "WHERE resolved_at IS NULL ORDER BY id DESC LIMIT 20").fetchall()
+    return {**counts, "alerts": alerts, "queues": queue_stats()}
+
+
+@protected.get("/clients")
+def clients() -> list[dict]:
+    return accounts.list_organizations()
+
+
+@protected.post("/clients")
+def create_client(body: ClientIn, request: Request) -> dict:
+    result = accounts.create_account(body.email, body.password, body.org_name, status="active")
+    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email}, ip=_ip(request))
+    return result
+
+
+@protected.post("/clients/{org_id}/status")
+def client_status(org_id: int, body: OrgStatusIn, request: Request) -> dict:
+    accounts.set_org_status(org_id, body.status, body.reason)
+    audit.log_action("client.status", f"org:{org_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/audit")
+def audit_log() -> list[dict]:
+    return audit.recent()
+
+
+@protected.post("/telegram/test")
+def telegram_test(request: Request) -> dict:
+    audit.log_action("telegram.test", ip=_ip(request))
+    return {"ok": send_to_admins("✅ Тест оповещений Почтаря")}
+
+
+@protected.post("/alerts/test")
+def alert_test() -> dict:
+    """Проверка всей цепочки: таблица alerts → воркер → Telegram."""
+    return {"id": raise_alert("test", "Проверочная тревога из админки", level="info")}
+
+
+# ---------- Этап 1: домены, доступы, журнал писем, серверы и IP ----------
+
+class DomainIn(BaseModel):
+    org_id: int
+    domain: str = Field(min_length=4, max_length=253)
+
+
+class FlagIn(BaseModel):
+    value: bool
+
+
+class AccessIn(BaseModel):
+    org_id: int
+    kind: str = Field(pattern="^(smtp|api)$")
+    name: str = Field(default="", max_length=120)
+    stream: str = "transactional"
+    allowed_domains: list[str] = Field(default_factory=list, max_length=50)
+
+
+class NodeIn(BaseModel):
+    name: str = Field(pattern=r"^[a-z0-9-]{1,40}$")
+    api_url: str = Field(min_length=8, max_length=300)
+
+
+class IpIn(BaseModel):
+    ip: str = Field(min_length=3, max_length=64)
+    node_id: int | None = None
+    pool: str = "transactional"
+    ptr_name: str = Field(default="", max_length=253)
+    status: str = Field(default="warmup", pattern="^(warmup|active|paused|retired)$")
+    weight: int = Field(default=100, ge=1, le=1000)
+
+
+class TestSendIn(BaseModel):
+    domain_id: int
+    to: EmailStr
+    stream: str = "transactional"
+
+
+@protected.get("/domains")
+def domain_list(org_id: int | None = None) -> list[dict]:
+    return domains.list_domains(org_id)
+
+
+@protected.post("/domains")
+def domain_create(body: DomainIn, request: Request) -> dict:
+    result = domains.create_domain(body.org_id, body.domain)
+    audit.log_action("domain.create", f"domain:{result['id']}", {"domain": result["domain"], "org_id": body.org_id},
+                     ip=_ip(request))
+    return result
+
+
+@protected.get("/domains/{domain_id}")
+def domain_get(domain_id: int) -> dict:
+    return domains.get_domain(domain_id)
+
+
+@protected.post("/domains/{domain_id}/check")
+def domain_check(domain_id: int) -> dict:
+    return domains.check_dns(domain_id)
+
+
+@protected.post("/domains/{domain_id}/manual")
+def domain_manual(domain_id: int, body: FlagIn, request: Request) -> dict:
+    result = domains.set_manual_verified(domain_id, body.value)
+    audit.log_action("domain.manual_verify", f"domain:{domain_id}", {"value": body.value}, ip=_ip(request))
+    return result
+
+
+@protected.delete("/domains/{domain_id}")
+def domain_delete(domain_id: int, request: Request) -> dict:
+    domains.delete_domain(domain_id)
+    audit.log_action("domain.delete", f"domain:{domain_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/access")
+def access_list(org_id: int | None = None) -> dict:
+    return {"smtp": credentials.list_smtp(org_id), "api": credentials.list_api_keys(org_id)}
+
+
+@protected.post("/access")
+def access_create(body: AccessIn, request: Request) -> dict:
+    if body.kind == "smtp":
+        result = credentials.create_smtp(body.org_id, body.name, body.stream, body.allowed_domains)
+    else:
+        result = credentials.create_api_key(body.org_id, body.name, body.stream, [], body.allowed_domains)
+    audit.log_action(f"access.{body.kind}.create", f"org:{body.org_id}",
+                     {"id": result["id"], "stream": body.stream, "name": body.name}, ip=_ip(request))
+    return result
+
+
+@protected.post("/access/smtp/{cred_id}/disabled")
+def smtp_disable(cred_id: int, body: FlagIn, request: Request) -> dict:
+    credentials.set_smtp_disabled(cred_id, body.value)
+    audit.log_action("access.smtp.disable" if body.value else "access.smtp.enable", f"smtp:{cred_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/access/api/{key_id}/revoke")
+def api_key_revoke(key_id: int, request: Request) -> dict:
+    credentials.revoke_api_key(key_id)
+    audit.log_action("access.api.revoke", f"api_key:{key_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/messages")
+def message_list(org_id: int | None = None, q: str = "", status: str = "", before_id: int | None = None) -> list[dict]:
+    return sending.list_messages(org_id, q[:200], status[:20], 100, before_id)
+
+
+@protected.get("/messages/{public_id}")
+def message_get(public_id: str) -> dict:
+    return sending.get_message(public_id)
+
+
+@protected.post("/test-send")
+def test_send(body: TestSendIn, request: Request) -> dict:
+    """Тестовое письмо от no-reply@<домен> — проверка всей цепочки: журнал → KumoMTA → событие."""
+    d = domains.get_domain(body.domain_id)
+    auth = {"org_id": d["org_id"], "stream": body.stream, "allowed_domains": []}
+    payload = {
+        "stream": body.stream, "from": {"email": f"no-reply@{d['domain']}", "name": d["org_name"]},
+        "to": [{"email": body.to, "name": ""}], "subject": "Проверка отправки — Почтарь",
+        "text": f"Тестовое письмо с домена {d['domain']}. Если вы его видите — цепочка работает.",
+        "html": f"<p>Тестовое письмо с домена <b>{d['domain']}</b>.</p><p>Если вы его видите — цепочка работает.</p>",
+        "tags": ["test"], "metadata": {"source": "admin"},
+    }
+    result = sending.send_message(auth, payload, source="test")
+    audit.log_action("message.test_send", f"domain:{body.domain_id}", {"to": body.to}, ip=_ip(request))
+    return result[0]
+
+
+@protected.get("/infra")
+def infra() -> dict:
+    with pool.connection() as conn:
+        nodes = conn.execute("SELECT id, name, api_url, enabled, version, last_seen_at, created_at FROM mta_nodes "
+                             "ORDER BY id").fetchall()
+        pools = conn.execute("SELECT id, name, description FROM ip_pools ORDER BY id").fetchall()
+        ips = conn.execute(
+            """SELECT a.id, a.ip, a.ptr_name, a.weight, a.status, a.warmup_started_at, a.ptr_ok, a.ptr_checked_at,
+                      n.name AS node, p.name AS pool
+               FROM ip_addresses a LEFT JOIN mta_nodes n ON n.id = a.node_id LEFT JOIN ip_pools p ON p.id = a.pool_id
+               ORDER BY a.id""").fetchall()
+    return {"nodes": nodes, "pools": pools, "ips": ips}
+
+
+@protected.post("/infra/nodes")
+def node_create(body: NodeIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        row = conn.execute(
+            """INSERT INTO mta_nodes (name, api_url) VALUES (%s, %s)
+               ON CONFLICT (name) DO UPDATE SET api_url = EXCLUDED.api_url RETURNING id""",
+            (body.name, body.api_url.rstrip("/")),
+        ).fetchone()
+    audit.log_action("infra.node.save", f"node:{body.name}", {"api_url": body.api_url}, ip=_ip(request))
+    return {"id": row["id"]}
+
+
+@protected.post("/infra/nodes/{node_id}/enabled")
+def node_enabled(node_id: int, body: FlagIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        if conn.execute("UPDATE mta_nodes SET enabled = %s WHERE id = %s", (body.value, node_id)).rowcount == 0:
+            raise DomainError("not_found", 404)
+    audit.log_action("infra.node.enabled", f"node:{node_id}", {"value": body.value}, ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/infra/ips")
+def ip_save(body: IpIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        pool_row = conn.execute("SELECT id FROM ip_pools WHERE name = %s", (body.pool,)).fetchone()
+        if pool_row is None:
+            raise DomainError("invalid", 422)
+        row = conn.execute(
+            """INSERT INTO ip_addresses (ip, node_id, pool_id, ptr_name, status, weight, warmup_started_at)
+               VALUES (%s, %s, %s, %s, %s, %s, CASE WHEN %s = 'warmup' THEN CURRENT_DATE END)
+               ON CONFLICT (ip) DO UPDATE SET node_id = EXCLUDED.node_id, pool_id = EXCLUDED.pool_id,
+                   ptr_name = EXCLUDED.ptr_name, status = EXCLUDED.status, weight = EXCLUDED.weight,
+                   warmup_started_at = COALESCE(ip_addresses.warmup_started_at, EXCLUDED.warmup_started_at)
+               RETURNING id""",
+            (body.ip.strip(), body.node_id, pool_row["id"], body.ptr_name.strip().lower(), body.status, body.weight,
+             body.status),
+        ).fetchone()
+    audit.log_action("infra.ip.save", f"ip:{body.ip}", body.model_dump(), ip=_ip(request))
+    return {"id": row["id"]}
+
+
+router.include_router(protected)

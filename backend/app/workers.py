@@ -1,0 +1,89 @@
+import logging
+import os
+import socket
+import threading
+
+from app.alerts import send_pending
+from app.domains import check_all_due, check_dns
+from app.sending import inject_job
+from app.config import settings
+from app.errors import DomainError
+from app.jobs import claim, claim_schedule, complete, fail, purge_finished, requeue_stale
+
+log = logging.getLogger("app.workers")
+_stop = threading.Event()
+_threads: list[threading.Thread] = []
+
+# kind → fn(job) -> dict | None. Обработчики идемпотентны: задача может выполниться повторно.
+# По этапам сюда добавятся: deliver_webhook, dnsbl_check, postmaster_pull,
+# inbox_placement_send / _check, rollup_stats, create_partitions ...
+HANDLERS: dict = {
+    "inject_message": inject_job,
+    "check_domain_dns": lambda job: {"status": check_dns(job["payload"]["domain_id"])["status"]},
+}
+
+# имя → (период, секунды; функция). Функция либо делает быструю работу, либо ставит задачи через enqueue.
+SCHEDULES = {
+    "send_alerts": (30, send_pending),
+    "purge_jobs": (86400, purge_finished),
+    "check_domains": (300, check_all_due),
+}
+
+
+def run_job(job: dict, worker_id: str) -> None:
+    handler = HANDLERS.get(job["kind"])
+    try:
+        if handler is None:
+            raise DomainError("unknown_kind")
+        complete(job["id"], worker_id, handler(job))
+    except DomainError as exc:
+        fail(job, worker_id, exc.code)
+    except Exception as exc:
+        log.exception("job %s (%s)", job["id"], job["kind"])
+        fail(job, worker_id, "internal", str(exc))
+
+
+def _runner(worker_id: str) -> None:
+    while not _stop.is_set():
+        try:
+            job = claim(worker_id)
+        except Exception:
+            log.exception("claim")
+            _stop.wait(5)
+            continue
+        if job is None:
+            _stop.wait(2)
+            continue
+        run_job(job, worker_id)
+
+
+def _scheduler() -> None:
+    _stop.wait(5)
+    while not _stop.is_set():
+        try:
+            requeue_stale()
+            for name, (interval, fn) in SCHEDULES.items():
+                if claim_schedule(name, interval):
+                    try:
+                        fn()
+                    except Exception:
+                        log.exception("schedule %s", name)
+        except Exception:
+            log.exception("scheduler")
+        _stop.wait(10)
+
+
+def start_workers() -> None:
+    base = f"{socket.gethostname()}:{os.getpid()}"
+    targets = [("scheduler", _scheduler, ())] + [
+        (f"runner-{i}", _runner, (f"{base}:{i}",)) for i in range(max(1, settings.worker_concurrency))]
+    for name, fn, args in targets:
+        t = threading.Thread(target=fn, args=args, name=name, daemon=True)
+        t.start()
+        _threads.append(t)
+
+
+def stop_workers(timeout: float = 20) -> None:
+    _stop.set()
+    for t in _threads:
+        t.join(timeout=timeout)

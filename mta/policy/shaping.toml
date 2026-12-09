@@ -1,0 +1,39 @@
+# Почтарь — ограничения скорости по провайдерам (ручной план прогрева, этап 1).
+# Дополняет стандартный shaping.toml KumoMTA (Google, Outlook, Yahoo уже описаны там).
+# Скорости действуют на КАЖДЫЙ IP отдельно (путь = IP × провайдер).
+# KumoMTA перечитывает файл сам; после правки проверить: kumod --validate (см. mta/README.md).
+#
+# Это потолок скорости, а не план объёма: письма сверх потолка ждут в очереди (код входа опоздает!).
+# Основной рычаг прогрева — сколько брендов и потоков переведено на нас (docs/plan.md, этап 1).
+# Потолки нового IP (поднимаем руками раз в 2–3 дня, если нет роста отказов и жалоб):
+#   дни 1–3:   gmail 60/h,  mail.ru 100/h, yandex 100/h, outlook 30/h
+#   дни 4–7:   gmail 150/h, mail.ru 250/h, yandex 250/h, outlook 75/h
+#   дни 8–14:  gmail 400/h, mail.ru 600/h, yandex 600/h, outlook 200/h
+#   дни 15–30: удваиваем раз в 3–4 дня до 2000/h
+# С этапа 5 лимиты считает backend сам (warmup_plans, ip_provider_state).
+
+["default"]
+max_message_rate = "200/h"
+connection_limit = 3
+
+[provider."google"]
+match = [{ MXSuffix = ".google.com" }, { MXSuffix = ".googlemail.com" }]
+max_message_rate = "60/h"
+connection_limit = 2
+
+[provider."mailru"]
+match = [{ MXSuffix = ".mail.ru" }]
+max_message_rate = "100/h"
+connection_limit = 2
+max_deliveries_per_connection = 20
+enable_tls = "Opportunistic"
+
+[provider."yandex"]
+match = [{ MXSuffix = ".yandex.ru" }, { MXSuffix = ".yandex.net" }]
+max_message_rate = "100/h"
+connection_limit = 2
+max_deliveries_per_connection = 20
+
+[provider."outlook"]
+match = [{ MXSuffix = ".olc.protection.outlook.com" }]
+max_message_rate = "30/h"

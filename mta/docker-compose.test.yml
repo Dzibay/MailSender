@@ -1,0 +1,29 @@
+name: pochtar-mta-test
+
+# Локальный стенд: KumoMTA + Mailpit. Наружу письма НЕ уходят — всё ловит Mailpit.
+#   docker compose -f docker-compose.test.yml up -d
+#   Backend запущен на компьютере (python run_api.py, порт 8000) с MTA_API_URL=http://127.0.0.1:18000
+#   Письма смотреть: http://localhost:8025
+#   SMTP клиента: localhost:2587 (STARTTLS с самоподписанным сертификатом, AUTH PLAIN)
+
+services:
+  kumomta:
+    image: ${KUMO_IMAGE:-ghcr.io/kumocorp/kumomta:latest}
+    environment:
+      POCHTAR_BACKEND_URL: http://host.docker.internal:8000/api
+      MTA_SECRET: ${MTA_SECRET:-local-mta-secret}
+      MTA_NODE_NAME: mta-test
+      MTA_HOSTNAME: mta-test.localhost
+      MTA_TEST_SMARTHOST: mailpit:1025
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - ./policy:/opt/kumomta/etc/policy:ro
+    ports:
+      - "2587:587"
+      - "127.0.0.1:18000:8000"
+    depends_on: [mailpit]
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"

@@ -1,0 +1,30 @@
+# TLS + reverse proxy на web (nginx). Переменные из compose: SITE_ADDRESS, ACME_EMAIL.
+{
+	email {$ACME_EMAIL}
+}
+
+{$SITE_ADDRESS} {
+	encode gzip zstd
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "SAMEORIGIN"
+	}
+	reverse_proxy web:80
+}
+
+# Публичный HTTP API клиентов: https://api.<домен>/v1/messages → backend /api/v1/messages
+api.{$SITE_ADDRESS} {
+	encode gzip zstd
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	handle /v1/* {
+		rewrite * /api{uri}
+		reverse_proxy web:80
+	}
+	respond 404
+}
+
+www.{$SITE_ADDRESS} {
+	redir https://{$SITE_ADDRESS}{uri} permanent
+}

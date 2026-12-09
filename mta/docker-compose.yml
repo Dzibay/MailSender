@@ -1,0 +1,49 @@
+name: pochtar-mta
+
+# Почтовый узел (mta1, mta2 …) — ОТДЕЛЬНЫЙ сервер со своими IP, не тот, где веб-часть.
+# cp .env.example .env && docker compose up -d
+# Сеть host: KumoMTA сам привязывается к нужному IP (source_address) при отправке.
+#   587/465 — приём SMTP от клиентов, 8443 — HTTPS для backend (inject), 80 — выпуск сертификата.
+
+x-logging: &default-logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+services:
+  kumomta:
+    # :latest — стабильная версия. Порт 465 (MTA_IMPLICIT_TLS=1) есть только в ghcr.io/kumocorp/kumomta:main
+    image: ${KUMO_IMAGE:-ghcr.io/kumocorp/kumomta:latest}
+    restart: unless-stopped
+    logging: *default-logging
+    network_mode: host
+    env_file: .env
+    environment:
+      # сертификат выпускает Caddy этого же узла (на имя MTA_HOSTNAME); KumoMTA перечитывает его раз в 5 минут
+      MTA_TLS_CERT: /certs/certificates/acme-v02.api.letsencrypt.org-directory/${MTA_HOSTNAME}/${MTA_HOSTNAME}.crt
+      MTA_TLS_KEY: /certs/certificates/acme-v02.api.letsencrypt.org-directory/${MTA_HOSTNAME}/${MTA_HOSTNAME}.key
+    volumes:
+      - ./policy:/opt/kumomta/etc/policy:ro
+      - kumo_spool:/var/spool/kumomta
+      - kumo_logs:/var/log/kumomta
+      - caddy_data:/certs:ro
+    depends_on: [caddy]
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    network_mode: host
+    environment:
+      MTA_HOSTNAME: ${MTA_HOSTNAME:?MTA_HOSTNAME is required (mta1.pochtar.org)}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+      BACKEND_IP: ${BACKEND_IP:?BACKEND_IP is required (IP веб-сервера платформы)}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  kumo_spool:
+  kumo_logs:
+  caddy_data:
+  caddy_config:
