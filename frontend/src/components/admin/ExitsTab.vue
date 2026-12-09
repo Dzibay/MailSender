@@ -201,7 +201,7 @@ const pct = (p) => {
         <tr><th>Поток</th><th>Провайдер</th><th>Клиент</th><th>Выходы</th><th></th></tr>
         <tr v-for="r in data.data.value.rules" :key="r.id" :class="{ off: !r.enabled }">
           <td>{{ STREAMS[r.stream] }}</td><td>{{ PROVIDERS[r.provider] || r.provider }}</td>
-          <td>{{ r.org_name || 'все' }}</td>
+          <td>{{ r.org_name || (r.trust === 'start' ? 'стартовые' : 'все') }}</td>
           <td>
             <span v-for="e in r.exits" :key="e.exit" class="badge">{{ exitTitle(e.exit) }} — {{
               Math.round((e.weight * 100) / (r.exits.reduce((s, v) => s + v.weight, 0) || 1)) }}%</span>

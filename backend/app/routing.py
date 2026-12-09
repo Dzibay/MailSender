@@ -142,13 +142,15 @@ def build_node_config(conn, node: str) -> dict:
             return exit_name in sources
         return bool(pools.get(exit_name))
 
-    routes = []
+    routes, start_rules = [], []
     for rule in _rules(conn, only_enabled=True):
         exits = [{"name": x["exit"], "weight": int(x["weight"])} for x in rule["exits"]
                  if int(x.get("weight") or 0) > 0 and usable(x["exit"])]
-        if exits:
-            routes.append({"stream": rule["stream"], "provider": rule["provider"], "org": rule["org_id"] or 0,
-                           "exits": exits})
+        if not exits:
+            continue
+        route = {"stream": rule["stream"], "provider": rule["provider"], "org": rule["org_id"] or 0, "exits": exits}
+        # правило для стартового уровня (схема «Стартовые · …») — ниже размножается на каждого стартового клиента
+        (start_rules if rule["trust"] == "start" and not rule["org_id"] else routes).append(route)
     from app import smart  # noqa: PLC0415 — smart импортирует routing
     from app.settings_store import get_setting  # noqa: PLC0415
 
@@ -160,15 +162,19 @@ def build_node_config(conn, node: str) -> dict:
         if usable(own_exit(o)):
             own_orgs.add(o)
             extra.append({"stream": "*", "provider": "*", "org": o, "exits": [{"name": own_exit(o), "weight": 1}]})
-    # стартовый уровень доверия (новые и сомнительные) — в стартовые пулы своего потока после собственных правил
-    # клиента, чтобы не портили основные IP. Пул потока пуст — стартовый пул другого потока; оба пусты — основные.
+    # стартовый уровень доверия (новые и сомнительные) — после собственных правил клиента: сначала правила
+    # стартовых потоков со схемы, без них — стартовые пулы своего потока, чтобы не портили основные IP.
+    # Пул потока пуст — стартовый пул другого потока; оба пусты — основные пулы.
     start_orgs = [o["id"] for o in conn.execute("SELECT id FROM organizations WHERE trust = 'start' ORDER BY id")
                   if o["id"] not in own_orgs]
+    tier_routes = list(start_rules)
     for stream in STREAMS:
+        if any(r["provider"] == "*" and r["stream"] in (stream, "*") for r in start_rules):
+            continue
         name = next((p for p in (f"start-{stream}", f"start-{other_stream(stream)}") if usable(p)), None)
         if name:
-            extra += [{"stream": stream, "provider": "*", "org": o, "exits": [{"name": name, "weight": 1}]}
-                      for o in start_orgs]
+            tier_routes.append({"stream": stream, "provider": "*", "exits": [{"name": name, "weight": 1}]})
+    extra += [{**r, "org": o} for o in start_orgs for r in tier_routes]
     routes[at:at] = extra
     # основной пул потока пуст — письма потока идут основным пулом другого потока (а не ждут в очереди)
     for stream in STREAMS:
@@ -221,7 +227,8 @@ def own_servers(conn) -> dict[int, list[str]]:
 def _rules(conn, only_enabled: bool = False) -> list[dict]:
     """Самые точные правила первыми: клиент → провайдер → поток."""
     return conn.execute(
-        f"""SELECT r.id, r.stream, r.provider, r.org_id, o.name AS org_name, r.exits, r.enabled, r.note, r.updated_at
+        f"""SELECT r.id, r.stream, r.provider, r.org_id, r.trust, o.name AS org_name, r.exits, r.enabled, r.note,
+                   r.updated_at
             FROM routing_rules r LEFT JOIN organizations o ON o.id = r.org_id
             {'WHERE r.enabled' if only_enabled else ''}
             ORDER BY (r.org_id IS NOT NULL) DESC, (r.provider <> '*') DESC, (r.stream <> '*') DESC, r.id""").fetchall()
@@ -247,8 +254,10 @@ def owned_exits(conn) -> dict[str, int]:
 
 
 def save_rule(rule_id: int | None, stream: str, provider: str, org_id: int | None, exits: list[dict],
-              enabled: bool, note: str) -> dict:
-    if stream not in ("*", "transactional", "bulk") or provider not in ("*", "other", *PROVIDERS):
+              enabled: bool, note: str, trust: str | None = None) -> dict:
+    """trust: '*' — все клиенты, 'start' — только стартовый уровень (схема); None — не менять (при правке)."""
+    if stream not in ("*", "transactional", "bulk") or provider not in ("*", "other", *PROVIDERS) \
+            or trust not in (None, "*", "start"):
         raise DomainError("invalid", 422)
     clean = []
     with pool.connection() as conn:
@@ -267,13 +276,14 @@ def save_rule(rule_id: int | None, stream: str, provider: str, org_id: int | Non
         if rule_id:
             row = conn.execute(
                 """UPDATE routing_rules SET stream = %s, provider = %s, org_id = %s, exits = %s, enabled = %s,
-                       note = %s, updated_at = NOW() WHERE id = %s RETURNING id""", (*params, rule_id)).fetchone()
+                       note = %s, trust = COALESCE(%s, trust), updated_at = NOW() WHERE id = %s RETURNING id""",
+                (*params, trust, rule_id)).fetchone()
             if row is None:
                 raise DomainError("not_found", 404)
         else:
             row = conn.execute(
-                """INSERT INTO routing_rules (stream, provider, org_id, exits, enabled, note)
-                   VALUES (%s, %s, %s, %s, %s, %s) RETURNING id""", params).fetchone()
+                """INSERT INTO routing_rules (stream, provider, org_id, exits, enabled, note, trust)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id""", (*params, trust or "*")).fetchone()
     return {"id": row["id"]}
 
 

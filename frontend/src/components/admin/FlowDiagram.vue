@@ -17,6 +17,7 @@ onMounted(flow.run)
 defineExpose({ reload: flow.run })
 
 const COLORS = { transactional: '#1F5EFF', bulk: '#0F9D8A' }
+const num = (n) => Number(n || 0).toLocaleString('ru-RU')
 const data = computed(() => flow.data.value)
 const exitsByName = computed(() => Object.fromEntries((data.value?.exits || []).map((e) => [e.exit, e])))
 const visibleExits = computed(() => (data.value?.exits || []).filter((e) =>
@@ -80,7 +81,7 @@ const edges = computed(() => {
       if (!a || !b) continue
       const p = share(s, l)
       out.push({ id: `${s.key}>${l.exit}`, stream: s, link: l, d: curve(a, b), m: mid(a, b), pct: p,
-                 color: COLORS[s.key], width: 2 + (p / 100) * 6, dead: !live(exitsByName.value[l.exit]) })
+                 color: COLORS[s.stream], width: 2 + (p / 100) * 6, dead: !live(exitsByName.value[l.exit]) })
     }
   }
   // подписи, оказавшиеся рядом, разводим по вертикали
@@ -231,16 +232,23 @@ async function ipDrop(pool) {
         <svg class="wires">
           <path v-for="e in edges" :key="e.id" :d="e.d" :stroke="e.color" :stroke-width="e.width" fill="none"
                 :stroke-dasharray="e.dead ? '6 6' : null" :opacity="e.dead ? .55 : .85" stroke-linecap="round" />
-          <path v-if="drag.on && drag.from" :d="curve(drag.from, drag.to)" :stroke="COLORS[drag.stream.key]" stroke-width="3"
+          <path v-if="drag.on && drag.from" :d="curve(drag.from, drag.to)" :stroke="COLORS[drag.stream.stream]" stroke-width="3"
                 stroke-dasharray="5 5" fill="none" />
         </svg>
 
         <div class="col streams">
           <div class="col-title">Потоки писем</div>
-          <div v-for="s in data.streams" :key="s.key" class="node stream" :style="{ '--c': COLORS[s.key] }">
-            <div class="row between"><b>{{ s.title }}</b><span class="muted small">{{ s.per_hour }}/ч</span></div>
-            <div class="muted small">{{ s.key === 'transactional' ? 'коды, чеки, уведомления' : 'рассылки и новости' }}</div>
-            <div v-if="s.implicit" class="small hint">по умолчанию — весь поток в свой пул</div>
+          <div v-for="s in data.streams" :key="s.key" class="node stream" :class="{ start: s.tier === 'start' }"
+               :style="{ '--c': COLORS[s.stream] }">
+            <div class="row between"><b>{{ s.title }}</b><span class="muted small">{{ num(s.per_hour) }}/ч</span></div>
+            <div class="muted small">{{ s.tier === 'start' ? 'новые и сомнительные клиенты' : 'проверенные клиенты' }} ·
+              {{ s.stream === 'transactional' ? 'коды, чеки, уведомления' : 'рассылки и новости' }}</div>
+            <div class="small counts">
+              <span :title="`Клиентов на уровне; писали за неделю — ${s.senders}`">клиентов <b>{{ num(s.clients) }}</b></span>
+              <span>сегодня <b>{{ num(s.today) }}</b></span>
+              <span>за неделю <b>{{ num(s.week) }}</b></span>
+            </div>
+            <div v-if="s.implicit" class="small hint">по умолчанию — {{ s.tier === 'start' ? 'в стартовый пул потока' : 'весь поток в свой пул' }}</div>
             <span class="port" :data-port="s.key" title="Потяните к выходу" @pointerdown="startDrag(s, $event)"></span>
           </div>
           <p v-if="data.precise_rules" class="small muted rules-note">
@@ -313,6 +321,7 @@ async function ipDrop(pool) {
     <div v-if="data" class="legend small muted row wrap">
       <span><i class="sw" :style="{ background: COLORS.transactional }"></i>Транзакционные</span>
       <span><i class="sw" :style="{ background: COLORS.bulk }"></i>Массовые</span>
+      <span>штриховая полоса — стартовые клиенты</span>
       <span><span class="dot ok"></span> в работе</span>
       <span><span class="dot warn"></span> прогрев</span>
       <span><span class="dot"></span> пауза</span>
@@ -339,6 +348,9 @@ async function ipDrop(pool) {
 .node { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; box-shadow: var(--shadow); position: relative; }
 .stream { border-left: 4px solid var(--c); padding-right: 22px; }
 .stream .hint { color: var(--warn); margin-top: 4px; }
+.stream.start { border-left-style: dashed; }
+.stream .counts { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 4px; color: var(--muted); }
+.stream .counts b { color: var(--text); font-weight: 600; }
 .port { position: absolute; right: -9px; top: 50%; width: 18px; height: 18px; margin-top: -9px; border-radius: 50%;
   background: var(--surface); border: 3px solid var(--c); cursor: crosshair; touch-action: none; transition: transform .12s; }
 .port:hover { transform: scale(1.25); }

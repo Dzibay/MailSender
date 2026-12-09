@@ -32,6 +32,9 @@ log = logging.getLogger("app.servers")
 
 REMOTE_DIR = "/opt/pochtar-mta"
 STREAMS = {"transactional": "Транзакционные", "bulk": "Массовые"}
+# потоки на схеме: ключ → (уровень клиентов, поток писем); ключ совпадает с пулом по умолчанию
+FLOW_STREAMS = {"start-transactional": ("start", "transactional"), "start-bulk": ("start", "bulk"),
+                "transactional": ("main", "transactional"), "bulk": ("main", "bulk")}
 POOL_TITLES = routing.POOL_TITLES
 STEPS = [
     ("connect", "Подключение по SSH"),
@@ -416,15 +419,30 @@ def servers_page() -> dict:
 
 
 def flow() -> dict:
-    """Схема: потоки → выходы. Доли — из общего правила потока; нет правила — весь поток в свой пул."""
+    """Схема: четыре потока (стартовые и основные × транзакционные и массовые) → выходы.
+    Доли — из общего правила потока; нет правила — весь поток в свой пул (стартовые — в стартовый)."""
     with pool.connection() as conn:
         rules = conn.execute(
-            """SELECT id, stream, exits, enabled FROM routing_rules
+            """SELECT id, stream, trust, exits, enabled FROM routing_rules
                WHERE provider = '*' AND org_id IS NULL AND stream IN ('transactional', 'bulk')
                ORDER BY enabled DESC, id""").fetchall()
         precise = conn.execute(
             "SELECT COUNT(*)::int AS n FROM routing_rules WHERE enabled AND (provider <> '*' OR org_id IS NOT NULL)"
         ).fetchone()["n"]
+        own_sql = "SELECT org_id FROM mta_nodes WHERE org_id IS NOT NULL"
+        # клиенты по уровню (кроме клиентов с личным сервером — их письма идут мимо этих потоков)
+        tier_clients = {r["tier"]: r["n"] for r in conn.execute(
+            f"""SELECT CASE WHEN trust = 'trusted' THEN 'main' ELSE 'start' END AS tier, COUNT(*)::int AS n
+                FROM organizations WHERE status <> 'deleted' AND id NOT IN ({own_sql}) GROUP BY 1""").fetchall()}
+        # письма по уровню клиента (текущему) и потоку: за час, сегодня, неделю; сколько клиентов писали за неделю
+        counts = {(r["tier"], r["stream"]): r for r in conn.execute(
+            f"""SELECT CASE WHEN o.trust = 'trusted' THEN 'main' ELSE 'start' END AS tier, m.stream,
+                       COUNT(*) FILTER (WHERE m.created_at > NOW() - INTERVAL '1 hour')::int AS hour,
+                       COUNT(*) FILTER (WHERE m.created_at >= date_trunc('day', NOW()))::int AS today,
+                       COUNT(*)::int AS week, COUNT(DISTINCT m.org_id)::int AS senders
+                FROM messages m JOIN organizations o ON o.id = m.org_id
+                WHERE m.created_at > NOW() - INTERVAL '7 days' AND m.org_id NOT IN ({own_sql})
+                GROUP BY 1, 2""").fetchall()}
         ips = conn.execute(
             """SELECT a.id, a.ip, a.status, a.weight, a.warmup_started_at, a.ptr_ok, n.name AS node,
                       CASE WHEN n.org_id IS NOT NULL THEN 'own-' || n.org_id ELSE p.name END AS pool
@@ -440,9 +458,6 @@ def flow() -> dict:
             """SELECT egress, COUNT(*)::int AS n FROM message_events
                WHERE occurred_at > NOW() - INTERVAL '1 hour' AND egress <> ''
                  AND type IN ('delivered', 'bounced', 'deferred') GROUP BY egress""").fetchall()}
-        per_stream = {r["stream"]: r["n"] for r in conn.execute(
-            """SELECT stream, COUNT(*)::int AS n FROM messages WHERE created_at > NOW() - INTERVAL '1 hour'
-               GROUP BY stream""").fetchall()}
         blocks = conn.execute(
             "SELECT exit, provider, kind FROM exit_blocks WHERE until > NOW() AND lifted_at IS NULL").fetchall()
     blocked = {}
@@ -450,12 +465,17 @@ def flow() -> dict:
         blocked.setdefault(b["exit"], []).append({"provider": b["provider"], "kind": b["kind"]})
 
     streams = []
-    for key, title in STREAMS.items():
-        rule = next((r for r in rules if r["stream"] == key and r["enabled"]), None)
+    for key, (tier, stream) in FLOW_STREAMS.items():
+        trust = "start" if tier == "start" else "*"
+        rule = next((r for r in rules if r["stream"] == stream and r["trust"] == trust and r["enabled"]), None)
         links = [{"exit": x["exit"], "weight": int(x.get("weight") or 0)} for x in rule["exits"]] if rule \
             else [{"exit": key, "weight": 100}]
-        streams.append({"key": key, "title": title, "rule_id": rule["id"] if rule else None, "implicit": rule is None,
-                        "links": links, "per_hour": per_stream.get(key, 0)})
+        c = counts.get((tier, stream)) or {}
+        streams.append({"key": key, "tier": tier, "stream": stream,
+                        "title": f"{'Стартовые' if tier == 'start' else 'Основные'} · {STREAMS[stream].lower()}",
+                        "rule_id": rule["id"] if rule else None, "implicit": rule is None, "links": links,
+                        "clients": tier_clients.get(tier, 0), "senders": c.get("senders", 0),
+                        "per_hour": c.get("hour", 0), "today": c.get("today", 0), "week": c.get("week", 0)})
 
     exits = []
     pools = [(name, POOL_TITLES.get(name, name), None) for name in routing.STREAM_POOLS]
@@ -485,15 +505,18 @@ def flow() -> dict:
     return {"streams": streams, "exits": exits, "failover": failover, "precise_rules": precise}
 
 
-def save_stream_links(stream: str, links: list[dict]) -> dict:
-    if stream not in STREAMS:
+def save_stream_links(key: str, links: list[dict]) -> dict:
+    """key — поток схемы: transactional, bulk (основные) или start-transactional, start-bulk (стартовые)."""
+    if key not in FLOW_STREAMS:
         raise DomainError("invalid", 422)
+    tier, stream = FLOW_STREAMS[key]
+    trust = "start" if tier == "start" else "*"
     with pool.connection() as conn:
         rule = conn.execute(
             """SELECT id, note FROM routing_rules WHERE provider = '*' AND org_id IS NULL AND stream = %s
-               ORDER BY enabled DESC, id LIMIT 1""", (stream,)).fetchone()
+                 AND trust = %s ORDER BY enabled DESC, id LIMIT 1""", (stream, trust)).fetchone()
     return routing.save_rule(rule["id"] if rule else None, stream, "*", None, links, True,
-                             rule["note"] if rule else "схема потоков")
+                             rule["note"] if rule else "схема потоков", trust)
 
 
 def set_failover(stream: str, exit_name: str) -> None:

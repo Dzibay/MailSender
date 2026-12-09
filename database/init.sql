@@ -706,3 +706,6 @@ INSERT INTO app_settings (key, value) VALUES
 ON CONFLICT (key) DO NOTHING;
 -- trust_mode: auto — уровень меняет рейтинг, manual — уровень закреплён админом
 UPDATE organizations SET trust_mode = 'manual' WHERE trust_mode IN ('start', 'trusted');
+
+-- Правило для уровня доверия: * — все клиенты, start — только стартовые (потоки «Стартовые · …» на схеме)
+ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS trust TEXT NOT NULL DEFAULT '*';

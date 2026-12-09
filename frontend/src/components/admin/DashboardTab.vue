@@ -109,9 +109,10 @@ const shares = (s) => {
             <button class="link small" @click="emit('go', 'flow')">Схема →</button>
           </div>
           <div v-for="s in d.flow.streams" :key="s.key" class="mini">
-            <div class="row between"><b :style="{ color: STREAM_C[s.key] }">{{ s.title }}</b><span class="muted small">{{ num(s.per_hour) }}/ч</span></div>
+            <div class="row between"><b :style="{ color: STREAM_C[s.stream] }">{{ s.title }}</b><span class="muted small">{{ num(s.per_hour) }}/ч</span></div>
+            <div class="small muted">клиентов {{ num(s.clients) }} · сегодня {{ num(s.today) }} · за неделю {{ num(s.week) }}</div>
             <div class="stack">
-              <i v-for="(x, k) in shares(s)" :key="x.exit" :style="{ width: x.pct + '%', opacity: 1 - k * 0.22, background: STREAM_C[s.key] }"
+              <i v-for="(x, k) in shares(s)" :key="x.exit" :style="{ width: x.pct + '%', opacity: 1 - k * 0.22, background: STREAM_C[s.stream] }"
                  :title="`${exitTitle(x.exit)}: ${x.pct}%`"></i>
             </div>
             <div class="small muted">
