@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { webApi } from '../api/web'
 import { useAsync } from '../composables/useAsync'
 import { setSession } from '../composables/useSession'
+import Logo from '../components/ui/Logo.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -58,6 +59,7 @@ async function submit() {
 
 <template>
   <form class="card narrow" @submit.prevent="submit">
+    <Logo :size="44" tile />
     <h1>{{ TITLES[mode] }}</h1>
     <p v-if="invite && mode === 'register'" class="muted">После регистрации вы сразу попадёте в организацию по приглашению.</p>
     <p v-if="notice" class="muted">{{ notice }}</p>

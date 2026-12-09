@@ -3,6 +3,11 @@ import { clearAdminSession, clearSession, getAdminSession, getSession } from '..
 // Код из backend (detail) → текст для человека. Добавлять сюда при каждом новом DomainError.
 export const ERRORS = {
   network: 'Нет связи с сервером. Проверьте интернет и попробуйте ещё раз.',
+  bad_ip: 'Нужен внешний IPv4-адрес сервера, например 203.0.113.10.',
+  bad_hostname: 'Имя узла — домен вида mta2.example.ru.',
+  install_running: 'Установка на этот сервер уже идёт.',
+  ip_taken: 'Этот IP уже подключён к другому узлу.',
+  mta_files_missing: 'На платформе нет файлов почтового узла — обновите backend.',
   server: 'Что-то пошло не так. Попробуйте позже.',
   invalid: 'Проверьте заполнение полей.',
   unauthorized: 'Войдите заново.',

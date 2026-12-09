@@ -7,8 +7,8 @@ const router = createRouter({
   routes: [
     { path: '/', name: 'home', component: HomeView },
     { path: '/login', name: 'login', component: () => import('../views/LoginView.vue') },
-    { path: '/cabinet', name: 'cabinet', component: () => import('../views/CabinetView.vue'), meta: { auth: true } },
-    { path: '/admin-panel', name: 'admin', component: () => import('../views/AdminView.vue') },
+    { path: '/cabinet', name: 'cabinet', component: () => import('../views/CabinetView.vue'), meta: { auth: true, shell: true } },
+    { path: '/admin-panel', name: 'admin', component: () => import('../views/AdminView.vue'), meta: { shell: true } },
     { path: '/invite/:token', name: 'invite', component: () => import('../views/InviteView.vue') },
     { path: '/u/:token', name: 'unsubscribe', component: () => import('../views/UnsubscribeView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },

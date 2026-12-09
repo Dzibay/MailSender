@@ -3,7 +3,7 @@ import os
 import socket
 import threading
 
-from app import billing, clients, codes, preflight, reputation, routing, scheduling, smart, stats, webhooks
+from app import billing, clients, codes, preflight, reputation, routing, scheduling, servers, smart, stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -22,6 +22,7 @@ HANDLERS: dict = {
     "inject_message": inject_job,
     "check_domain_dns": lambda job: {"status": check_dns(job["payload"]["domain_id"])["status"]},
     "deliver_webhook": webhooks.deliver_job,
+    "install_server": servers.install_job,
 }
 
 # имя → (период, секунды; функция). Функция либо делает быструю работу, либо ставит задачи через enqueue.

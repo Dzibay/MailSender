@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, billing, clients as clients_mod, credentials, domains, preflight, reputation, routing, scheduling, sending, smart, stats, suppressions, system_mail, templates, webhooks
+from app import accounts, audit, billing, clients as clients_mod, credentials, domains, preflight, reputation, routing, scheduling, sending, servers, smart, stats, suppressions, system_mail, templates, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -969,6 +969,113 @@ def settings_test_mail(body: TestMailIn, request: Request) -> dict:
     ok = system_mail.send(body.to, "Проверка служебной почты", ["Служебные письма платформы уходят. Всё работает."])
     audit.log_action("settings.test_mail", body.to, {"ok": ok}, ip=_ip(request))
     return {"ok": ok}
+
+
+# ---------- Главная, серверы и схема потоков ----------
+
+class ServerIn(BaseModel):
+    ip: str = Field(min_length=7, max_length=45)
+    ssh_port: int = Field(default=22, ge=1, le=65535)
+    pool: str = Field(default="bulk", max_length=20)
+    hostname: str = Field(default="", max_length=200)
+    title: str = Field(default="", max_length=100)
+
+
+class LinkIn(BaseModel):
+    exit: str = Field(min_length=1, max_length=80)
+    weight: int = Field(ge=0, le=1000)
+
+
+class FlowIn(BaseModel):
+    links: list[LinkIn] = Field(min_length=1, max_length=30)
+
+
+class FailoverIn(BaseModel):
+    exit: str = Field(default="", max_length=80)
+
+
+class PoolIn(BaseModel):
+    pool: str = Field(min_length=1, max_length=20)
+
+
+class WarmupIn(BaseModel):
+    force: bool = False
+
+
+@protected.get("/dashboard")
+def dashboard() -> dict:
+    return servers.dashboard()
+
+
+@protected.post("/alerts/{alert_id}/resolve")
+def alert_resolve(alert_id: int, request: Request) -> dict:
+    servers.resolve_alert(alert_id)
+    audit.log_action("alert.resolve", f"alert:{alert_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/servers")
+def servers_page() -> dict:
+    return servers.servers_page()
+
+
+@protected.post("/servers")
+def server_add(body: ServerIn, request: Request) -> dict:
+    res = servers.create_install(body.ip, body.ssh_port, body.pool, body.hostname, body.title)
+    audit.log_action("server.install", body.ip, {**body.model_dump(), **res}, ip=_ip(request))
+    return res
+
+
+@protected.post("/servers/{install_id}/retry")
+def server_retry(install_id: int, request: Request) -> dict:
+    servers.retry_install(install_id)
+    audit.log_action("server.retry", f"install:{install_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.delete("/servers/{install_id}")
+def server_delete(install_id: int, request: Request) -> dict:
+    servers.delete_install(install_id)
+    audit.log_action("server.install_delete", f"install:{install_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/servers/{install_id}/dns-check")
+def server_dns(install_id: int) -> dict:
+    return servers.check_dns(install_id)
+
+
+@protected.post("/nodes/{node_id}/warmup")
+def node_warmup(node_id: int, body: WarmupIn, request: Request) -> dict:
+    res = servers.start_warmup(node_id, body.force)
+    audit.log_action("node.warmup", f"node:{node_id}", {**res, "force": body.force}, ip=_ip(request))
+    return res
+
+
+@protected.get("/flow")
+def flow() -> dict:
+    return servers.flow()
+
+
+@protected.post("/flow/failover")
+def flow_failover(body: FailoverIn, request: Request) -> dict:
+    servers.set_failover(body.exit)
+    audit.log_action("flow.failover", body.exit or "(нет)", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/flow/{stream}")
+def flow_save(stream: str, body: FlowIn, request: Request) -> dict:
+    res = servers.save_stream_links(stream, [x.model_dump() for x in body.links])
+    audit.log_action("flow.save", stream, {"links": [x.model_dump() for x in body.links]}, ip=_ip(request))
+    return {"ok": True, "rule": res}
+
+
+@protected.post("/infra/ips/{ip_id}/pool")
+def ip_pool(ip_id: int, body: PoolIn, request: Request) -> dict:
+    servers.set_ip_pool(ip_id, body.pool)
+    audit.log_action("ip.pool", f"ip:{ip_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
 
 
 router.include_router(protected)

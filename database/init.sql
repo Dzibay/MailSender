@@ -627,3 +627,23 @@ CREATE TABLE IF NOT EXISTS template_versions (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (template_id, version)
 );
+
+-- ---------- Установка новых почтовых узлов по SSH (страница «Серверы и потоки») ----------
+CREATE TABLE IF NOT EXISTS server_installs (
+    id          BIGSERIAL PRIMARY KEY,
+    ip          TEXT NOT NULL,
+    ssh_port    INT NOT NULL DEFAULT 22,
+    node_name   TEXT NOT NULL,
+    hostname    TEXT NOT NULL,
+    pool        TEXT NOT NULL DEFAULT 'bulk',
+    title       TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'queued',     -- queued | running | done | failed
+    step        TEXT NOT NULL DEFAULT '',
+    log         TEXT NOT NULL DEFAULT '',
+    error       TEXT NOT NULL DEFAULT '',
+    host_key    TEXT NOT NULL DEFAULT '',            -- ключ сервера с первого входа (защита от подмены)
+    node_id     BIGINT REFERENCES mta_nodes (id) ON DELETE SET NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    finished_at TIMESTAMPTZ
+);
