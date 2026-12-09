@@ -43,7 +43,7 @@ end
 local INTERNAL_HEADERS = { 'X-Pochtar-Id', 'X-Pochtar-Org', 'X-Pochtar-Stream' }
 local DKIM_HEADERS = {
   'From', 'To', 'Cc', 'Subject', 'Date', 'Message-ID', 'Reply-To',
-  'MIME-Version', 'Content-Type', 'List-Unsubscribe', 'List-Unsubscribe-Post',
+  'MIME-Version', 'Content-Type', 'List-Unsubscribe', 'List-Unsubscribe-Post', 'Feedback-ID',
 }
 
 -- ---------- Запросы в backend ----------
@@ -119,6 +119,10 @@ kumo.on('init', function()
   }
 
   listener.listen = '0.0.0.0:587'
+  kumo.start_esmtp_listener(listener)
+
+  -- порт 25: только входящие отказы (DSN) и жалобы (ARF) на bounce.<домен> клиента, см. get_listener_domain
+  listener.listen = '0.0.0.0:25'
   kumo.start_esmtp_listener(listener)
 
   if IMPLICIT_TLS then
@@ -202,12 +206,45 @@ kumo.on('smtp_server_auth_plain', function(authz, authc, password, conn_meta)
   return true
 end)
 
--- Ретрансляция на любые домены — только после успешного AUTH
+local function is_bounce_domain(domain)
+  return string.find(string.lower(domain or ''), '^bounce%.') ~= nil
+end
+
+-- Ретрансляция на любые домены — только после успешного AUTH.
+-- На bounce.<домен> принимаем от кого угодно, но только отчёты: отказы (OOB) и жалобы (ARF) —
+-- KumoMTA разберёт их, запишет в журнал (→ backend) и никуда не перешлёт; прочее отклонит.
 kumo.on('get_listener_domain', function(domain, listener, conn_meta)
   if conn_meta:get_meta 'authz_id' then
     local peer = conn_meta:get_meta 'received_from' or ''
     local ip = string.match(peer, '^%[?(.-)%]?:%d+$') or peer
     return kumo.make_listener_domain { relay_from = { ip } }
+  end
+  if is_bounce_domain(domain) then
+    return kumo.make_listener_domain { log_oob = true, log_arf = true }
+  end
+end)
+
+-- Адрес в списке подавления клиента — отклоняем сразу при RCPT TO (как и в HTTP API)
+local function urlencode(s)
+  return (string.gsub(s, '[^%w%-%._~@]', function(c)
+    return string.format('%%%02X', string.byte(c))
+  end))
+end
+
+local suppressed_cached = kumo.memoize(function(org, stream, email)
+  return backend_call('GET', string.format('/mta/suppressed?org=%s&stream=%s&email=%s', urlencode(org),
+    urlencode(stream), urlencode(string.lower(email)))).suppressed
+end, { name = 'pochtar_suppressed', ttl = '1 minute', capacity = 100000 })
+
+kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
+  local org = conn_meta:get_meta 'pch_org'
+  if not org then
+    return
+  end
+  local email = recipient.user .. '@' .. recipient.domain
+  local ok, res = pcall(suppressed_cached, org, conn_meta:get_meta 'pch_stream' or 'transactional', email)
+  if ok and res then
+    kumo.reject(550, '5.7.1 Recipient is on the suppression list (unsubscribed, complained or invalid)')
   end
 end)
 
@@ -234,6 +271,12 @@ local function prepare(msg, org_id, stream)
   msg:set_meta('pch_stream', stream)
   msg:set_meta('tenant', stream)      -- tenant → пул IP (get_queue_config)
 
+  -- для отчётов о жалобах: Gmail Postmaster (Feedback-ID) и Mail.ru Postmaster (X-Postmaster-Msgtype)
+  msg:remove_all_named_headers 'Feedback-ID'
+  msg:remove_all_named_headers 'X-Postmaster-Msgtype'
+  msg:prepend_header('Feedback-ID', string.format('%s:o%s:pochtar', stream, tostring(org_id)))
+  msg:prepend_header('X-Postmaster-Msgtype', stream)
+
   msg:dkim_sign(kumo.dkim.rsa_sha256_signer {
     domain = domain,
     selector = info.selector,
@@ -246,6 +289,9 @@ end
 kumo.on('smtp_server_message_received', function(msg, conn_meta)
   local org_id = msg:get_meta 'pch_org'
   if not org_id then
+    if is_bounce_domain(msg:recipient().domain) then
+      return   -- входящий отказ/жалоба: разбор и журнал делает сам KumoMTA (log_oob / log_arf)
+    end
     kumo.reject(530, '5.7.0 Authentication required')
   end
 

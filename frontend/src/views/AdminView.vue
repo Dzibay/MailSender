@@ -4,6 +4,9 @@ import AccessTab from '../components/admin/AccessTab.vue'
 import DomainsTab from '../components/admin/DomainsTab.vue'
 import InfraTab from '../components/admin/InfraTab.vue'
 import MessagesTab from '../components/admin/MessagesTab.vue'
+import StatsTab from '../components/admin/StatsTab.vue'
+import SuppressionsTab from '../components/admin/SuppressionsTab.vue'
+import WebhooksTab from '../components/admin/WebhooksTab.vue'
 import { adminApi } from '../api/admin'
 import { useAsync } from '../composables/useAsync'
 import { useAdminSession } from '../composables/useSession'
@@ -43,12 +46,16 @@ async function telegramTest() {
 }
 
 // вкладки-компоненты грузят свои данные сами; им нужен только список клиентов
-const loaders = { overview, clients, audit, domains: clients, access: clients, messages: clients }
+const loaders = {
+  overview, clients, audit, domains: clients, access: clients, messages: clients, stats: clients,
+  suppressions: clients, webhooks: clients,
+}
 watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immediate: true })
 
 const TABS = {
-  overview: 'Обзор', clients: 'Клиенты', domains: 'Домены', access: 'Доступы', messages: 'Письма',
-  infra: 'Серверы и IP', audit: 'Журнал действий',
+  overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', domains: 'Домены', access: 'Доступы',
+  messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
+  audit: 'Журнал действий',
 }
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 </script>
@@ -121,6 +128,9 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <AccessTab v-if="tab === 'access'" :orgs="clients.data.value || []" />
     <MessagesTab v-if="tab === 'messages'" :orgs="clients.data.value || []" />
     <InfraTab v-if="tab === 'infra'" />
+    <StatsTab v-if="tab === 'stats'" :orgs="clients.data.value || []" />
+    <SuppressionsTab v-if="tab === 'suppressions'" :orgs="clients.data.value || []" />
+    <WebhooksTab v-if="tab === 'webhooks'" :orgs="clients.data.value || []" />
 
     <table v-if="tab === 'audit' && audit.data.value">
       <tr><th>Когда</th><th>Действие</th><th>Объект</th><th>IP</th></tr>

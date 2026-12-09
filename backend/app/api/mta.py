@@ -39,6 +39,12 @@ def config(node: str, version: str = "") -> dict:
     return mta.node_config(node[:100], version)
 
 
+@router.get("/suppressed")
+def suppressed(org: int, stream: str, email: str) -> dict:
+    """Lua-хук RCPT TO: отклонить адрес при приёме по SMTP, если он в списке подавления клиента."""
+    return {"suppressed": mta.is_suppressed(org, stream[:20], email[:320])}
+
+
 @router.post("/events")
 def events(records: list[dict]) -> dict:
     return mta.ingest_events(records[:1000])

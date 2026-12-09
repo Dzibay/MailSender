@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
+from app import stats, suppressions, unsubscribe, webhooks
 from app.config import settings
 from app.credentials import STREAMS
 from app.db import pool
@@ -130,15 +131,25 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
             ).fetchall()
             if existing:
                 return [{"id": r["public_id"], "to": r["to_email"], "status": r["status"]} for r in existing]
-        _check_limits(conn, org_id, len(recipients))
+        blocked = suppressions.suppressed_set(conn, org_id, [r["email"] for r in recipients], stream)
+        if len(blocked) >= len({r["email"].strip().lower() for r in recipients}):
+            raise DomainError("suppressed", 422)
+        _check_limits(conn, org_id, len(recipients) - len(blocked))
         for rcpt in recipients:
             to_email = rcpt["email"].strip()
+            if to_email.lower() in blocked:
+                stats.bump(conn, org_id, stream, "suppressed")
+                results.append({"id": None, "to": to_email, "status": "suppressed"})
+                continue
             public_id = new_public_id()
+            unsub = data.get("unsubscribe_url") or ""
+            if not unsub and stream == "bulk":
+                unsub = unsubscribe.url_for(public_id)   # массовым письмам отписка обязательна (Gmail, Mail.ru)
             raw = build_mime(public_id=public_id, org_id=org_id, stream=stream, from_email=from_email,
                              from_name=data["from"].get("name") or "", to_email=to_email,
                              to_name=rcpt.get("name") or "", subject=data["subject"], html=data.get("html") or "",
                              text=data.get("text") or "", reply_to=data.get("reply_to") or "", headers=headers,
-                             unsubscribe_url=data.get("unsubscribe_url") or "")
+                             unsubscribe_url=unsub)
             if len(raw) > MAX_SIZE:
                 raise DomainError("too_large", 413)
             row = conn.execute(
@@ -151,6 +162,7 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
             conn.execute("INSERT INTO message_bodies (message_id, raw) VALUES (%s, %s)", (row["id"], zlib.compress(raw)))
             conn.execute("INSERT INTO message_events (message_id, org_id, type) VALUES (%s, %s, 'accepted')",
                          (row["id"], org_id))
+            stats.bump(conn, org_id, stream, "accepted")
             to_inject.append(row["id"])
             results.append({"id": public_id, "to": to_email, "status": "queued"})
 
@@ -221,10 +233,17 @@ def inject(message_id: int) -> bool:
 
 def _mark_failed(message_id: int, org_id: int, reason: str) -> None:
     with pool.connection() as conn:
-        conn.execute("UPDATE messages SET status = 'failed', last_response = %s, updated_at = NOW() WHERE id = %s",
-                     (reason, message_id))
+        msg = conn.execute(
+            """UPDATE messages SET status = 'failed', last_response = %s, updated_at = NOW()
+               WHERE id = %s AND status NOT IN ('failed', 'delivered', 'bounced')
+               RETURNING id, public_id, org_id, stream, to_email, tags, metadata""",
+            (reason, message_id)).fetchone()
+        if msg is None:
+            return
         conn.execute("INSERT INTO message_events (message_id, org_id, type, response) VALUES (%s, %s, 'failed', %s)",
                      (message_id, org_id, reason))
+        stats.bump(conn, org_id, msg["stream"], "failed")
+        webhooks.emit(conn, org_id, "failed", msg)
 
 
 def inject_job(job: dict) -> dict:

@@ -4,11 +4,12 @@
 """
 import json
 import logging
+import re
 from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
-from app import credentials, domains
+from app import bounces, credentials, domains, stats, suppressions, webhooks
 from app.db import pool
 
 log = logging.getLogger("app.mta")
@@ -21,6 +22,8 @@ EVENT_TYPES = {
     "Bounce": ("bounced", "bounced"),
     "Expiration": ("failed", "failed"),
     "AdminBounce": ("failed", "failed"),
+    "OOB": ("bounced", "bounced"),        # отказ пришёл позже отдельным письмом (DSN) на bounce-домен
+    "Feedback": ("complained", None),     # жалоба на спам (ARF от Mail.ru / Яндекса / FBL)
 }
 # Итоговые статусы не перезаписываются промежуточными (события могут прийти не по порядку)
 FINAL = ("delivered", "bounced", "failed")
@@ -112,20 +115,78 @@ def _create_smtp_message(conn, record: dict, public_id: str) -> dict | None:
     except ValueError:
         metadata = {}
     cred = meta.get("pch_cred")
-    return conn.execute(
-        """INSERT INTO messages (public_id, org_id, stream, source, smtp_credential_id, from_email, from_domain,
+    stream = meta.get("pch_stream") or "transactional"
+    msg = conn.execute(
+        f"""INSERT INTO messages (public_id, org_id, stream, source, smtp_credential_id, from_email, from_domain,
                   to_email, to_domain, subject, tags, metadata, mta_id, size_bytes, injected_at)
            VALUES (%s, %s, %s, 'smtp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
-           ON CONFLICT (public_id) DO NOTHING RETURNING id, org_id, status""",
-        (public_id, org_id, meta.get("pch_stream") or "transactional", int(cred) if str(cred).isdigit() else None,
+           ON CONFLICT (public_id) DO NOTHING RETURNING {_MSG_COLS}""",
+        (public_id, org_id, stream, int(cred) if str(cred).isdigit() else None,
          from_email, from_email.rsplit("@", 1)[-1].lower(), recipient, recipient.rsplit("@", 1)[-1].lower(),
          _header(record, "Subject")[:500], tags, Jsonb(metadata), record.get("id") or "", record.get("size") or 0),
     ).fetchone()
+    if msg:
+        stats.bump(conn, org_id, stream, "accepted", _ts(record))
+    return msg
+
+
+_MSG_COLS = "id, public_id, org_id, status, stream, to_email, tags, metadata"
+_PUBLIC_ID_RE = re.compile(r"msg_[0-9a-f]{16,40}")
+
+
+def _find_async(conn, record: dict) -> dict | None:
+    """OOB-отказ или жалоба (ARF) пришли отдельным письмом: ищем исходное по X-Pochtar-Id внутри,
+    иначе — по адресу получателя (последнее письмо за 30 дней)."""
+    for public_id in dict.fromkeys(_PUBLIC_ID_RE.findall(json.dumps(record, ensure_ascii=False))):
+        msg = conn.execute(f"SELECT {_MSG_COLS} FROM messages WHERE public_id = %s", (public_id,)).fetchone()
+        if msg:
+            return msg
+    arf = ((record.get("feedback_report") or {}).get("arf") or {})
+    rcpts = arf.get("original_rcpt_to") or []
+    email = (rcpts[0] if isinstance(rcpts, list) and rcpts else rcpts) or record.get("recipient") or ""
+    if not isinstance(email, str) or "@" not in email:
+        return None
+    return conn.execute(
+        f"""SELECT {_MSG_COLS} FROM messages WHERE lower(to_email) = lower(%s)
+            AND created_at > NOW() - INTERVAL '30 days' ORDER BY id DESC LIMIT 1""",
+        (email.strip("<> "),)).fetchone()
+
+
+def _after_event(conn, msg: dict, kind: str, response: str, code: int | None, details: dict, at: datetime) -> None:
+    """Последствия события: подавление адреса, статистика, вебхуки. Только при смене статуса."""
+    prev = msg["status"]
+    org_id, stream = msg["org_id"], msg["stream"]
+    if kind == "Delivery" and prev not in FINAL:
+        stats.bump(conn, org_id, stream, "delivered", at)
+        webhooks.emit(conn, org_id, "delivered", msg, occurred_at=at)
+    elif kind in ("Bounce", "OOB") and (prev not in FINAL or (kind == "OOB" and prev == "delivered")):
+        cls = details.get("class", "hard")
+        if prev == "delivered":
+            stats.bump(conn, org_id, stream, "delivered", at, -1)
+        stats.bump(conn, org_id, stream, "bounced", at)
+        webhooks.emit(conn, org_id, "bounced", msg, occurred_at=at,
+                      bounce={"class": cls, "reason": details.get("bounce_classification", ""), "smtp_code": code,
+                              "response": response})
+        if cls in bounces.PERMANENT_SUPPRESS and suppressions.add(
+                conn, org_id, msg["to_email"], "all", "hard_bounce", response[:300], msg["id"]):
+            webhooks.emit(conn, org_id, "suppressed", msg, occurred_at=at)
+    elif kind == "TransientFailure" and prev not in FINAL:
+        stats.bump(conn, org_id, stream, "deferred", at)
+        webhooks.emit(conn, org_id, "deferred", msg, occurred_at=at,
+                      bounce={"class": details.get("class", "soft"), "reason": "", "smtp_code": code,
+                              "response": response})
+    elif kind in ("Expiration", "AdminBounce") and prev not in FINAL:
+        stats.bump(conn, org_id, stream, "failed", at)
+        webhooks.emit(conn, org_id, "failed", msg, occurred_at=at)
+    elif kind == "Feedback":
+        if suppressions.add(conn, org_id, msg["to_email"], "bulk", "complaint", "жалоба на спам (FBL)", msg["id"]):
+            stats.bump(conn, org_id, stream, "complained", at)
+            webhooks.emit(conn, org_id, "complained", msg, occurred_at=at)
 
 
 def ingest_events(records: list[dict]) -> dict:
-    """Пачка записей журнала от KumoMTA. Идемпотентно по смыслу: повтор пачки даст дубль событий,
-    но статус письма от этого не испортится (итоговые статусы не перезаписываются)."""
+    """Пачка записей журнала от KumoMTA. Повтор пачки даст дубль строк в журнале событий,
+    но статус, статистика и вебхуки срабатывают только при смене статуса."""
     stored = skipped = 0
     with pool.connection() as conn:
         for record in records:
@@ -137,12 +198,17 @@ def ingest_events(records: list[dict]) -> dict:
             public_id = _header(record, "X-Pochtar-Id") or (record.get("meta") or {}).get("pch_id") or ""
             mta_id = record.get("id") or ""
             msg = None
-            if public_id:
-                msg = conn.execute("SELECT id, org_id, status FROM messages WHERE public_id = %s", (public_id,)).fetchone()
-            if msg is None and mta_id:
-                msg = conn.execute("SELECT id, org_id, status FROM messages WHERE mta_id = %s", (mta_id,)).fetchone()
-            if msg is None and kind == "Reception" and public_id:
-                msg = _create_smtp_message(conn, record, public_id)
+            if kind in ("OOB", "Feedback"):
+                msg = _find_async(conn, record)
+                mta_id = ""
+            else:
+                if public_id:
+                    msg = conn.execute(f"SELECT {_MSG_COLS} FROM messages WHERE public_id = %s",
+                                       (public_id,)).fetchone()
+                if msg is None and mta_id:
+                    msg = conn.execute(f"SELECT {_MSG_COLS} FROM messages WHERE mta_id = %s", (mta_id,)).fetchone()
+                if msg is None and kind == "Reception" and public_id:
+                    msg = _create_smtp_message(conn, record, public_id)
             if msg is None:
                 skipped += 1
                 continue
@@ -153,28 +219,43 @@ def ingest_events(records: list[dict]) -> dict:
             at = _ts(record)
             details = {k: record.get(k) for k in ("bounce_classification", "num_attempts", "site", "egress_pool")
                        if record.get(k) not in (None, "", "Uncategorized")}
+            if kind in ("Bounce", "OOB", "TransientFailure"):
+                details["class"] = bounces.classify(code, response, str(record.get("bounce_classification") or ""))
+            if kind == "Feedback":
+                arf = (record.get("feedback_report") or {}).get("arf") or {}
+                details["feedback_type"] = arf.get("feedback_type") or "abuse"
+                details["user_agent"] = str(arf.get("user_agent") or "")[:100]
             conn.execute(
                 """INSERT INTO message_events (message_id, org_id, type, response, smtp_code, egress, peer, details,
                           occurred_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (msg["id"], msg["org_id"], event_type, response if kind != "Reception" else "", code, egress, peer,
-                 Jsonb(details), at),
+                (msg["id"], msg["org_id"], event_type, response if kind not in ("Reception", "Feedback") else "", code,
+                 egress, peer, Jsonb(details), at),
             )
+            _after_event(conn, msg, kind, response, code, details, at)
             conn.execute(
                 """UPDATE messages SET
                        mta_id = CASE WHEN mta_id = '' THEN %(mta_id)s ELSE mta_id END,
-                       status = CASE WHEN %(status)s::text IS NULL OR status = ANY (%(final)s) THEN status
+                       status = CASE WHEN %(status)s::text IS NULL THEN status
+                                     WHEN %(kind)s = 'OOB' AND status <> 'bounced' THEN 'bounced'
+                                     WHEN status = ANY (%(final)s) THEN status
                                      ELSE %(status)s END,
                        last_response = CASE WHEN %(status)s::text IS NULL THEN last_response ELSE %(resp)s END,
                        egress = CASE WHEN %(egress)s <> '' THEN %(egress)s ELSE egress END,
                        attempts = GREATEST(attempts, %(attempts)s),
-                       bounce_class = CASE WHEN %(kind)s = 'Bounce' THEN %(bclass)s ELSE bounce_class END,
+                       bounce_class = CASE WHEN %(kind)s IN ('Bounce', 'OOB') THEN %(bclass)s ELSE bounce_class END,
                        updated_at = NOW()
                    WHERE id = %(id)s""",
                 {"mta_id": mta_id, "status": new_status, "final": list(FINAL), "resp": response, "egress": egress,
                  # num_attempts в KumoMTA = попыток ДО этой; сама попытка — +1
                  "attempts": int(record.get("num_attempts") or 0)
                              + (1 if kind in ("Delivery", "TransientFailure", "Bounce") else 0), "kind": kind,
-                 "bclass": str(record.get("bounce_classification") or ""), "id": msg["id"]},
+                 "bclass": details.get("class", ""), "id": msg["id"]},
             )
             stored += 1
     return {"stored": stored, "skipped": skipped}
+
+
+def is_suppressed(org_id: int, stream: str, email: str) -> bool:
+    """Для Lua-хука RCPT TO при приёме по SMTP."""
+    with pool.connection() as conn:
+        return bool(suppressions.suppressed_set(conn, org_id, [email], stream))

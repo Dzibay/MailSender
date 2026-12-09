@@ -24,7 +24,7 @@ KumoMTA ──HTTPS──► backend /api/mta/auth|dkim|config|events
    `cp .env.example .env` → заполнить `MTA_NODE_NAME`, `MTA_HOSTNAME`, `BACKEND_IP`, `MTA_SECRET` (тот же, что на веб-сервере).
 4. `docker compose up -d caddy` → дождаться сертификата (`docker compose logs caddy`, строка `certificate obtained`),
    затем `docker compose up -d`. KumoMTA перечитывает сертификат сам раз в 5 минут, продление — без перезапуска.
-5. Открыть порты: 25 исходящий (у Timeweb разблокировать через поддержку), входящие 80, 587, 465, 8443.
+5. Открыть порты: 25 исходящий (у Timeweb разблокировать через поддержку), входящие 25 (отказы и жалобы на bounce-домены), 80, 587, 465, 8443.
 6. Проверить: в админке у узла появится «last seen»; тестовое письмо из вкладки «Домены» → дошло, в заголовках `dkim=pass`.
 
 ## Проверка политики после правки

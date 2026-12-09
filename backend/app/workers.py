@@ -3,6 +3,7 @@ import os
 import socket
 import threading
 
+from app import stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -20,6 +21,7 @@ _threads: list[threading.Thread] = []
 HANDLERS: dict = {
     "inject_message": inject_job,
     "check_domain_dns": lambda job: {"status": check_dns(job["payload"]["domain_id"])["status"]},
+    "deliver_webhook": webhooks.deliver_job,
 }
 
 # имя → (период, секунды; функция). Функция либо делает быструю работу, либо ставит задачи через enqueue.
@@ -27,6 +29,9 @@ SCHEDULES = {
     "send_alerts": (30, send_pending),
     "purge_jobs": (86400, purge_finished),
     "check_domains": (300, check_all_due),
+    "webhooks": (10, webhooks.schedule_due),
+    "check_spikes": (300, stats.check_spikes),
+    "purge_old": (86400, stats.purge_old),
 }
 
 

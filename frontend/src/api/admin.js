@@ -1,4 +1,5 @@
 import { post, request } from './http'
+import { getAdminSession } from '../composables/useSession'
 
 const qs = (params) => {
   const s = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== '' && v != null)).toString()
@@ -39,4 +40,29 @@ export const adminApi = {
   saveNode: (payload) => post('/api/admin/infra/nodes', payload),
   setNodeEnabled: (id, value) => post(`/api/admin/infra/nodes/${id}/enabled`, { value }),
   saveIp: (payload) => post('/api/admin/infra/ips', payload),
+
+  // статистика, подавления, вебхуки
+  stats: (filters) => request(`/api/admin/stats${qs(filters)}`),
+  suppressions: (filters) => request(`/api/admin/suppressions${qs(filters)}`),
+  addSuppression: (payload) => post('/api/admin/suppressions', payload),
+  importSuppressions: (payload) => post('/api/admin/suppressions/import', payload),
+  deleteSuppression: (id) => request(`/api/admin/suppressions/${id}`, { method: 'DELETE' }),
+  webhooks: (orgId) => request(`/api/admin/webhooks${qs({ org_id: orgId })}`),
+  createWebhook: (payload) => post('/api/admin/webhooks', payload),
+  updateWebhook: (id, payload) => request(`/api/admin/webhooks/${id}`, { method: 'PATCH', body: JSON.stringify(payload) }),
+  deleteWebhook: (id) => request(`/api/admin/webhooks/${id}`, { method: 'DELETE' }),
+  testWebhook: (id) => post(`/api/admin/webhooks/${id}/test`),
+  webhookSecret: (id) => post(`/api/admin/webhooks/${id}/secret`),
+}
+
+// CSV отдаётся файлом, а не JSON — качаем отдельно с тем же токеном
+export async function downloadSuppressions(orgId) {
+  const res = await fetch(`/api/admin/suppressions/export?org_id=${orgId}`, {
+    headers: { Authorization: `Bearer ${getAdminSession()}` }, cache: 'no-store',
+  })
+  if (!res.ok) throw new Error('export')
+  const url = URL.createObjectURL(await res.blob())
+  const a = Object.assign(document.createElement('a'), { href: url, download: `suppressions-${orgId}.csv` })
+  a.click()
+  URL.revokeObjectURL(url)
 }

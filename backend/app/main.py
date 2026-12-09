@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from app.api.admin import router as admin_router
 from app.api.mta import router as mta_router
 from app.api.public import router as public_router
+from app.api.unsub import router as unsub_router
 from app.api.web import router as web_router
 from app.config import settings
 from app.db import ensure_schema, pool
@@ -41,3 +42,4 @@ app.include_router(web_router, prefix="/api")
 app.include_router(admin_router, prefix="/api/admin")
 app.include_router(mta_router, prefix="/api")
 app.include_router(public_router, prefix="/api")
+app.include_router(unsub_router, prefix="/api")

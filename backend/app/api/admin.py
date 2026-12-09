@@ -1,8 +1,8 @@
 """Админка владельца платформы: /api/admin/*"""
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, sending
+from app import accounts, audit, credentials, domains, sending, stats, suppressions, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, require_admin
 from app.db import pool
@@ -274,6 +274,109 @@ def ip_save(body: IpIn, request: Request) -> dict:
         ).fetchone()
     audit.log_action("infra.ip.save", f"ip:{body.ip}", body.model_dump(), ip=_ip(request))
     return {"id": row["id"]}
+
+
+# ---------- Этап 2: статистика, подавления, вебхуки ----------
+
+class SuppressionIn(BaseModel):
+    org_id: int
+    email: str = Field(min_length=3, max_length=320)
+    scope: str = Field(default="all", pattern="^(all|bulk)$")
+
+
+class SuppressionImportIn(BaseModel):
+    org_id: int
+    content: str = Field(max_length=20_000_000)
+    scope: str = Field(default="all", pattern="^(all|bulk)$")
+
+
+class WebhookIn(BaseModel):
+    org_id: int
+    url: str = Field(min_length=8, max_length=2000)
+    events: list[str] = Field(default_factory=lambda: list(webhooks.DEFAULT_EVENTS), max_length=10)
+
+
+class WebhookPatch(BaseModel):
+    url: str | None = Field(default=None, max_length=2000)
+    events: list[str] | None = Field(default=None, max_length=10)
+    enabled: bool | None = None
+
+
+@protected.get("/stats")
+def stats_get(org_id: int | None = None, days: int = 14, stream: str = "") -> dict:
+    return stats.series(org_id, days, stream[:20])
+
+
+@protected.get("/suppressions")
+def suppression_list(org_id: int | None = None, q: str = "", reason: str = "",
+                     before_id: int | None = None) -> list[dict]:
+    return suppressions.list_suppressions(org_id, q[:200], reason[:20], 100, before_id)
+
+
+@protected.post("/suppressions")
+def suppression_add(body: SuppressionIn, request: Request) -> dict:
+    result = suppressions.add_manual(body.org_id, body.email, body.scope)
+    audit.log_action("suppression.add", f"org:{body.org_id}", {"email": result["email"], "scope": body.scope},
+                     ip=_ip(request))
+    return result
+
+
+@protected.post("/suppressions/import")
+def suppression_import(body: SuppressionImportIn, request: Request) -> dict:
+    result = suppressions.import_csv(body.org_id, body.content, body.scope)
+    audit.log_action("suppression.import", f"org:{body.org_id}", {**result, "scope": body.scope}, ip=_ip(request))
+    return result
+
+
+@protected.get("/suppressions/export")
+def suppression_export(org_id: int) -> Response:
+    return Response(suppressions.export_csv(org_id), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": f'attachment; filename="suppressions-{org_id}.csv"'})
+
+
+@protected.delete("/suppressions/{suppression_id}")
+def suppression_delete(suppression_id: int, request: Request) -> dict:
+    suppressions.remove(None, suppression_id)
+    audit.log_action("suppression.delete", f"suppression:{suppression_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/webhooks")
+def webhook_list(org_id: int | None = None) -> list[dict]:
+    return webhooks.list_webhooks(org_id)
+
+
+@protected.post("/webhooks")
+def webhook_create(body: WebhookIn, request: Request) -> dict:
+    result = webhooks.create(body.org_id, body.url, body.events)
+    audit.log_action("webhook.create", f"webhook:{result['id']}", {"url": body.url, "org_id": body.org_id},
+                     ip=_ip(request))
+    return result
+
+
+@protected.patch("/webhooks/{webhook_id}")
+def webhook_update(webhook_id: int, body: WebhookPatch, request: Request) -> dict:
+    webhooks.update(webhook_id, None, url=body.url, events=body.events, enabled=body.enabled)
+    audit.log_action("webhook.update", f"webhook:{webhook_id}", body.model_dump(exclude_none=True), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.delete("/webhooks/{webhook_id}")
+def webhook_delete(webhook_id: int, request: Request) -> dict:
+    webhooks.delete(webhook_id, None)
+    audit.log_action("webhook.delete", f"webhook:{webhook_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/webhooks/{webhook_id}/test")
+def webhook_test(webhook_id: int) -> dict:
+    return webhooks.send_test(webhook_id, None)
+
+
+@protected.post("/webhooks/{webhook_id}/secret")
+def webhook_secret(webhook_id: int, request: Request) -> dict:
+    audit.log_action("webhook.reveal_secret", f"webhook:{webhook_id}", ip=_ip(request))
+    return {"secret": webhooks.reveal_secret(webhook_id, None)}
 
 
 router.include_router(protected)

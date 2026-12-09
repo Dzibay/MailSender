@@ -3,7 +3,7 @@ name: pochtar-mta
 # Почтовый узел (mta1, mta2 …) — ОТДЕЛЬНЫЙ сервер со своими IP, не тот, где веб-часть.
 # cp .env.example .env && docker compose up -d
 # Сеть host: KumoMTA сам привязывается к нужному IP (source_address) при отправке.
-#   587/465 — приём SMTP от клиентов, 8443 — HTTPS для backend (inject), 80 — выпуск сертификата.
+#   587/465 — приём SMTP от клиентов, 25 — входящие отказы и жалобы на bounce.<домен>, 8443 — HTTPS для backend (inject), 80 — выпуск сертификата.
 
 x-logging: &default-logging
   driver: json-file

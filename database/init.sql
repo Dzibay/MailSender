@@ -272,3 +272,72 @@ CREATE TABLE IF NOT EXISTS ip_addresses (
     ptr_checked_at    TIMESTAMPTZ,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- =====================================================================
+-- Этап 2. События и защита адресов
+-- =====================================================================
+
+-- Подавленные адреса: на них не отправляем. scope: all — никакие письма, bulk — только массовые.
+-- Хранятся бессрочно.
+CREATE TABLE IF NOT EXISTS suppressions (
+    id          BIGSERIAL PRIMARY KEY,
+    org_id      BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    email       TEXT NOT NULL,
+    scope       TEXT NOT NULL DEFAULT 'all',        -- all | bulk
+    reason      TEXT NOT NULL DEFAULT 'manual',     -- hard_bounce | complaint | unsubscribe | manual | import
+    details     TEXT NOT NULL DEFAULT '',
+    message_id  BIGINT,                             -- письмо, из-за которого подавили
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_suppressions ON suppressions (org_id, lower(email), scope);
+CREATE INDEX IF NOT EXISTS idx_suppressions_org_created ON suppressions (org_id, created_at DESC);
+
+-- Вебхуки клиентов: события пачками до 100, подпись HMAC-SHA256
+CREATE TABLE IF NOT EXISTS webhooks (
+    id             BIGSERIAL PRIMARY KEY,
+    org_id         BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    url            TEXT NOT NULL,
+    secret_enc     TEXT NOT NULL,                   -- Fernet
+    events         TEXT[] NOT NULL DEFAULT '{delivered,bounced,failed,complained,unsubscribed}',
+    enabled        BOOLEAN NOT NULL DEFAULT TRUE,
+    disabled_reason TEXT NOT NULL DEFAULT '',
+    last_success_at TIMESTAMPTZ,
+    last_error     TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_org ON webhooks (org_id);
+
+-- Очередь событий на доставку: одна строка = событие × вебхук
+CREATE TABLE IF NOT EXISTS webhook_outbox (
+    id           BIGSERIAL PRIMARY KEY,
+    webhook_id   BIGINT NOT NULL REFERENCES webhooks (id) ON DELETE CASCADE,
+    event        JSONB NOT NULL,
+    status       TEXT NOT NULL DEFAULT 'pending',   -- pending | delivered | failed
+    attempts     INT NOT NULL DEFAULT 0,
+    next_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_error   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_due ON webhook_outbox (webhook_id, next_at) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_webhook_outbox_created ON webhook_outbox (created_at);
+
+-- Сводка по часам: графики и тревоги не сканируют messages
+CREATE TABLE IF NOT EXISTS stats_hourly (
+    hour         TIMESTAMPTZ NOT NULL,
+    org_id       BIGINT NOT NULL,
+    stream       TEXT NOT NULL DEFAULT 'transactional',
+    accepted     INT NOT NULL DEFAULT 0,
+    delivered    INT NOT NULL DEFAULT 0,
+    deferred     INT NOT NULL DEFAULT 0,
+    bounced      INT NOT NULL DEFAULT 0,
+    failed       INT NOT NULL DEFAULT 0,
+    complained   INT NOT NULL DEFAULT 0,
+    unsubscribed INT NOT NULL DEFAULT 0,
+    suppressed   INT NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, org_id, stream)
+);
+CREATE INDEX IF NOT EXISTS idx_stats_hourly_org ON stats_hourly (org_id, hour);
+
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created_at);
+CREATE INDEX IF NOT EXISTS idx_message_events_type ON message_events (type, occurred_at);

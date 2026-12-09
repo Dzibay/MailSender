@@ -9,6 +9,7 @@ const router = createRouter({
     { path: '/login', name: 'login', component: () => import('../views/LoginView.vue') },
     { path: '/cabinet', name: 'cabinet', component: () => import('../views/CabinetView.vue'), meta: { auth: true } },
     { path: '/admin-panel', name: 'admin', component: () => import('../views/AdminView.vue') },
+    { path: '/u/:token', name: 'unsubscribe', component: () => import('../views/UnsubscribeView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
   scrollBehavior: (to, _from, saved) => saved || { top: 0 },
