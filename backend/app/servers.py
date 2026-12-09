@@ -33,7 +33,7 @@ log = logging.getLogger("app.servers")
 REMOTE_DIR = "/opt/pochtar-mta"
 STREAMS = {"transactional": "Транзакционные", "bulk": "Массовые"}
 POOL_TITLES = {"transactional": "Пул «транзакционный»", "bulk": "Пул «массовый»", "spare": "Запасной пул",
-               "clients": "Пул сторонних клиентов"}
+               "clients": "Стартовый пул (новые и сомнительные клиенты)"}
 STEPS = [
     ("connect", "Подключение по SSH"),
     ("system", "Проверка сервера"),

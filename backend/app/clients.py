@@ -1,5 +1,11 @@
-"""Сторонние клиенты: оценка (0–100), автопауза по порогам, рост лимита по истории, правка из админки,
+"""Клиенты: оценка (0–100), уровень доверия, автопауза по порогам, рост лимита по истории, правка из админки,
 допуск письма (статус, суточный лимит, баланс) — общий для HTTP API и SMTP.
+
+Уровни доверия (куда уходят письма):
+  start   — стартовый пул IP «clients»: новые и сомнительные клиенты, чтобы не портили общие IP;
+  trusted — общие пулы потоков (транзакционный / массовый);
+  личный сервер клиента — выше обоих, если настроен.
+Режим trust_mode: auto — уровень меняет рейтинг (update_trust), start / trusted — закреплён админом.
 
 Оценка за сутки по письмам клиента:
   жёсткие отказы (адреса нет, домена нет, прочие 5xx) — плохая база адресов;
@@ -20,6 +26,7 @@ from app.settings_store import get_setting
 
 log = logging.getLogger("app.clients")
 STATUSES = ("review", "active", "paused", "blocked")
+TRUST_MODES = ("auto", "start", "trusted")
 HARD = ("no_mailbox", "bad_domain", "hard")
 INVALID = ("no_mailbox", "bad_domain")
 
@@ -60,7 +67,7 @@ def admit(conn, org_id: int, count: int) -> None:
 
 def _metrics(conn, hours: int = 24) -> list[dict]:
     return conn.execute(
-        """SELECT o.id, o.name, o.status, o.is_client,
+        """SELECT o.id, o.name, o.status, o.trust, o.trust_mode,
                   COUNT(m.id) FILTER (WHERE m.source <> 'test')::int AS sent,
                   COUNT(m.id) FILTER (WHERE m.status = 'delivered')::int AS delivered,
                   COUNT(m.id) FILTER (WHERE m.status = 'bounced' AND m.bounce_class = ANY (%(hard)s))::int AS hard,
@@ -89,7 +96,8 @@ def score_of(m: dict) -> tuple[int | None, dict]:
 
 
 def score_all() -> list[dict]:
-    """Расписание воркера (каждые 10 минут): оценка всех, автопауза сторонних клиентов по порогам."""
+    """Расписание воркера (каждые 10 минут): оценка всех, автопауза по порогам.
+    Не останавливаем только закреплённых админом доверенных (свои бренды) — по ним тревога."""
     bounce_max = _num("autopause_org_bounce_pct", 5)
     complaint_max = _num("autopause_org_complaint_pct", 0.3)
     min_sent = _num("autopause_org_min_sent", 200)
@@ -114,10 +122,13 @@ def score_all() -> list[dict]:
             resolve_alert(f"org_bad:{m['id']}")
             continue
         text = f"Клиент «{m['name']}» (#{m['id']}): за сутки {m['sent']} писем, " + ", ".join(reasons)
-        if m["is_client"]:
+        if m["trust_mode"] != "trusted":
             with pool.connection() as conn:
+                # автопауза заодно возвращает клиента в стартовый пул (если уровень по рейтингу)
                 done = conn.execute(
-                    """UPDATE organizations SET status = 'paused', paused_reason = %s
+                    """UPDATE organizations SET status = 'paused', paused_reason = %s,
+                              trust_at = CASE WHEN trust_mode = 'auto' AND trust <> 'start' THEN NOW() ELSE trust_at END,
+                              trust = CASE WHEN trust_mode = 'auto' THEN 'start' ELSE trust END
                        WHERE id = %s AND status IN ('active', 'review')""",
                     ("Автопауза: " + "; ".join(reasons), m["id"])).rowcount
             if done:
@@ -127,13 +138,71 @@ def score_all() -> list[dict]:
                 paused.append({"org_id": m["id"], "reasons": reasons})
         else:
             # свой бренд не останавливаем сами — только тревога
-            raise_alert("org_bad", text + ". Это свой бренд — автопаузы нет, проверьте рассылку.",
+            raise_alert("org_bad", text + ". Клиент закреплён доверенным — автопаузы нет, проверьте рассылку.",
                         level="critical", dedupe_key=f"org_bad:{m['id']}")
     return paused
 
 
+def update_trust() -> list[dict]:
+    """Расписание воркера (раз в час): перевод между стартовым пулом и доверенными по рейтингу.
+
+    Повышение (start → trusted): клиент активен, с регистрации прошло не меньше trust_min_days дней,
+    за 30 дней доставлено не меньше trust_min_delivered писем и оценка за 30 дней не ниже trust_min_score.
+    Понижение (trusted → start): за 7 дней от trust_drop_min_sent писем и оценка ниже trust_drop_score.
+    Закреплённый админом уровень (trust_mode start / trusted) рейтинг не трогает.
+    """
+    min_days = _num("trust_min_days", 14)
+    min_delivered = _num("trust_min_delivered", 2000)
+    min_score = _num("trust_min_score", 90)
+    drop_score = _num("trust_drop_score", 70)
+    drop_min_sent = _num("trust_drop_min_sent", 100)
+    changes = []
+    with pool.connection() as conn:
+        # закреплённые — уровень равен режиму
+        conn.execute("""UPDATE organizations SET trust = trust_mode, trust_at = NOW()
+                        WHERE trust_mode IN ('start', 'trusted') AND trust <> trust_mode""")
+        autos = {r["id"]: r for r in conn.execute(
+            """SELECT id, name, status, trust, created_at < NOW() - make_interval(days => %s) AS old_enough
+               FROM organizations WHERE trust_mode = 'auto'""", (int(min_days),)).fetchall()}
+        if not autos:
+            return changes
+        month = {m["id"]: m for m in _metrics(conn, 24 * 30)}
+        week = {m["id"]: m for m in _metrics(conn, 24 * 7)}
+        for oid, o in autos.items():
+            if o["trust"] == "start":
+                m = month.get(oid)
+                if not m or o["status"] != "active" or not o["old_enough"] or m["delivered"] < min_delivered:
+                    continue
+                score, _ = score_of(m)
+                if score is None or score < min_score:
+                    continue
+                new, why = "trusted", f"оценка за 30 дней {score}, доставлено {m['delivered']}"
+            else:
+                m = week.get(oid)
+                if not m or m["sent"] < drop_min_sent:
+                    continue
+                score, _ = score_of(m)
+                if score is None or score >= drop_score:
+                    continue
+                new, why = "start", f"оценка за 7 дней {score} (порог {drop_score:g}), писем {m['sent']}"
+            conn.execute("""UPDATE organizations SET trust = %s, trust_at = NOW()
+                            WHERE id = %s AND trust_mode = 'auto'""", (new, oid))
+            changes.append({"org_id": oid, "name": o["name"], "from": o["trust"], "to": new, "why": why})
+    for c in changes:
+        audit.log_action("org.trust", f"org:{c['org_id']}", c, actor="system")
+        if c["to"] == "start":
+            raise_alert("org_trust_drop",
+                        f"Клиент «{c['name']}» (#{c['org_id']}) переведён в стартовый пул: {c['why']}.",
+                        dedupe_key=f"org_trust_drop:{c['org_id']}")
+        else:
+            resolve_alert(f"org_trust_drop:{c['org_id']}")
+    if changes:
+        log.info("уровень доверия изменён: %s", [(c["org_id"], c["to"]) for c in changes])
+    return changes
+
+
 def grow_limits() -> list[dict]:
-    """Раз в сутки: хорошим сторонним клиентам, которые упираются в лимит, поднимаем его."""
+    """Раз в сутки: хорошим клиентам с лимитом, которые упираются в него, поднимаем лимит."""
     good = _num("client_good_score", 90)
     growth = _num("client_limit_growth_pct", 50) / 100
     cap = int(_num("client_limit_max", 200000))
@@ -144,7 +213,7 @@ def grow_limits() -> list[dict]:
                       (SELECT COUNT(*)::int FROM messages m WHERE m.org_id = o.id
                          AND m.created_at > NOW() - INTERVAL '1 day') AS sent
                FROM organizations o
-               WHERE o.is_client AND o.status = 'active' AND o.daily_limit > 0 AND o.daily_limit < %s
+               WHERE o.status = 'active' AND o.daily_limit > 0 AND o.daily_limit < %s
                  AND o.score IS NOT NULL AND o.score >= %s
                  AND (o.limit_grown_at IS NULL OR o.limit_grown_at < NOW() - INTERVAL '20 hours')""",
             (cap, good)).fetchall()
@@ -165,7 +234,8 @@ def grow_limits() -> list[dict]:
 def list_clients(limit: int = 500) -> list[dict]:
     with pool.connection() as conn:
         return conn.execute(
-            """SELECT o.id, o.name, o.status, o.paused_reason, o.daily_limit, o.created_at, o.is_client, o.tariff_id,
+            """SELECT o.id, o.name, o.status, o.paused_reason, o.daily_limit, o.created_at, o.trust, o.trust_mode, o.trust_at,
+                      o.tariff_id,
                       t.name AS tariff_name, o.balance, o.note, o.score, o.score_details, o.score_at, o.own_fallback,
                       (SELECT COALESCE(array_agg(n.id ORDER BY n.id), '{}') FROM mta_nodes n
                        WHERE n.org_id = o.id) AS own_nodes,
@@ -191,8 +261,13 @@ def update_client(org_id: int, data: dict) -> dict:
         fields.append("paused_reason = %s"); params.append(str(data.get("paused_reason") or "")[:300])  # noqa: E702
     if "daily_limit" in data:
         fields.append("daily_limit = %s"); params.append(max(int(data["daily_limit"]), 0))  # noqa: E702
-    if "is_client" in data:
-        fields.append("is_client = %s"); params.append(bool(data["is_client"]))  # noqa: E702
+    if "trust_mode" in data:
+        if data["trust_mode"] not in TRUST_MODES:
+            raise DomainError("invalid", 422)
+        fields.append("trust_mode = %s"); params.append(data["trust_mode"])  # noqa: E702
+        if data["trust_mode"] != "auto":
+            fields.append("trust = %s"); params.append(data["trust_mode"])  # noqa: E702
+            fields.append("trust_at = NOW()")
     if "own_fallback" in data:
         if data["own_fallback"] not in ("wait", "shared"):
             raise DomainError("invalid", 422)
@@ -222,8 +297,8 @@ def update_client(org_id: int, data: dict) -> dict:
 
 
 def setup_new_client(conn, org_id: int) -> None:
-    """Самостоятельная регистрация: сторонний клиент, стартовый лимит, тариф по умолчанию."""
+    """Новый клиент: стартовый лимит, тариф по умолчанию. Уровень доверия — стартовый (по умолчанию в базе)."""
     from app.billing import default_tariff_id  # noqa: PLC0415
-    conn.execute("""UPDATE organizations SET is_client = TRUE, daily_limit = %s,
+    conn.execute("""UPDATE organizations SET daily_limit = %s,
                         tariff_id = (SELECT id FROM tariffs WHERE id = %s AND active) WHERE id = %s""",
                  (int(_num("client_start_limit", 1000)), default_tariff_id(), org_id))

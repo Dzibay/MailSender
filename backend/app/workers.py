@@ -44,6 +44,7 @@ SCHEDULES = {
     "check_placement": (300, reputation.check_placement),
     "google_postmaster": (86400, reputation.fetch_google_postmaster),
     "score_clients": (600, clients.score_all),
+    "update_trust": (3600, clients.update_trust),
     "grow_limits": (86400, clients.grow_limits),
     "payments_check": (600, billing.check_pending),
     "purge_preflight": (86400, preflight.purge_old),

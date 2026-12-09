@@ -32,7 +32,7 @@ class ClientIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=200)
     org_name: str = Field(min_length=2, max_length=120)
-    is_client: bool = False   # сторонний клиент: пул clients, тариф, автопауза
+    trust_mode: str = "auto"   # auto — стартовый пул и рост по рейтингу; start / trusted — закрепить уровень
 
 
 class ClientUpdateIn(BaseModel):
@@ -40,7 +40,7 @@ class ClientUpdateIn(BaseModel):
     status: str | None = None
     paused_reason: str = Field(default="", max_length=300)
     daily_limit: int | None = Field(default=None, ge=0, le=10_000_000)
-    is_client: bool | None = None
+    trust_mode: str | None = None   # auto | start | trusted
     tariff_id: int | None = None
     note: str | None = Field(default=None, max_length=1000)
     own_fallback: str | None = None   # личный сервер недоступен: wait | shared
@@ -110,8 +110,8 @@ def clients() -> list[dict]:
 @protected.post("/clients")
 def create_client(body: ClientIn, request: Request) -> dict:
     result = accounts.create_account(body.email, body.password, body.org_name, status="active",
-                                     is_client=body.is_client)
-    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email, "is_client": body.is_client},
+                                     trust_mode=body.trust_mode)
+    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email, "trust_mode": body.trust_mode},
                      ip=_ip(request))
     return result
 
@@ -929,11 +929,15 @@ SETTINGS = {
     "rspamd_url": "Адрес rspamd для проверки на спам, например http://rspamd:11333 (пусто — без него)",
     "rspamd_reject_score": "…сколько баллов rspamd — блок рассылки",
     "review_daily_limit": "Лимит писем в сутки для клиента «на проверке»",
-    "client_start_limit": "Стартовый суточный лимит нового стороннего клиента",
+    "client_start_limit": "Стартовый суточный лимит нового клиента",
     "client_limit_growth_pct": "Рост лимита хорошего клиента за сутки, %",
     "client_limit_max": "…до какого лимита растить автоматически",
     "client_good_score": "…минимальная оценка клиента (0–100) для роста лимита",
-    "clients_pool_enabled": "Сторонние клиенты — через отдельный пул IP «clients» (1/0)",
+    "trust_min_days": "Доверие: в стартовом пуле не меньше, дней (с регистрации)",
+    "trust_min_delivered": "…и доставлено за 30 дней не меньше, писем",
+    "trust_min_score": "…и оценка за 30 дней не ниже (0–100) — тогда в доверенные",
+    "trust_drop_score": "Доверие: оценка за 7 дней ниже этой (0–100) — обратно в стартовый пул",
+    "trust_drop_min_sent": "…если за 7 дней писем не меньше",
     "default_tariff_id": "Тариф по умолчанию для новых клиентов (номер тарифа, пусто — без тарифа)",
     "yookassa_shop_id": "ЮKassa: shopId",
     "yookassa_secret_key": "ЮKassa: секретный ключ",

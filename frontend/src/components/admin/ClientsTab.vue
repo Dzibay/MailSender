@@ -6,6 +6,8 @@ import { useAsync } from '../../composables/useAsync'
 const emit = defineEmits(['changed'])
 const STATUS = { review: 'на проверке', active: 'активен', paused: 'на паузе', blocked: 'заблокирован' }
 const KIND = { topup: 'пополнение', charge: 'списание', manual: 'вручную' }
+const TRUST_MODE = { auto: 'по рейтингу', start: 'всегда стартовый', trusted: 'всегда доверенный' }
+const TRUST = { start: 'стартовый', trusted: 'доверенный' }
 
 const list = useAsync(() => adminApi.clients())
 const tariffs = useAsync(() => adminApi.tariffs())
@@ -28,13 +30,13 @@ async function copyCreds() {
   copied.value = true
 }
 
-const newClient = reactive({ email: '', password: '', org_name: '', is_client: true })
+const newClient = reactive({ email: '', password: '', org_name: '', trust_mode: 'auto' })
 async function createClient() {
   const sent = { ...newClient, email: newClient.email.trim(), password: newClient.password.trim() }
   if (await action.run(() => adminApi.createClient(sent))) {
     creds.value = { email: sent.email.toLowerCase(), password: sent.password }
     copied.value = false
-    Object.assign(newClient, { email: '', password: '', org_name: '', is_client: true })
+    Object.assign(newClient, { email: '', password: '', org_name: '', trust_mode: 'auto' })
     reload()
   }
 }
@@ -58,7 +60,7 @@ function edit(c) {
   open.value = c.id
   Object.assign(form, {
     name: c.name, status: c.status, paused_reason: c.paused_reason || '', daily_limit: c.daily_limit,
-    is_client: c.is_client, tariff_id: c.tariff_id ?? '', note: c.note || '', own_fallback: c.own_fallback || 'wait',
+    trust_mode: c.trust_mode, tariff_id: c.tariff_id ?? '', note: c.note || '', own_fallback: c.own_fallback || 'wait',
   })
   billing.run(c.id)
 }
@@ -98,7 +100,9 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
       <input v-model="newClient.password" type="text" placeholder="Пароль (от 10 символов)" required minlength="10"
              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
       <button type="button" class="link small" @click="newClient.password = genPassword()">Придумать</button>
-      <label class="row small"><input v-model="newClient.is_client" type="checkbox" /> сторонний клиент</label>
+      <label class="small">Доверие
+        <select v-model="newClient.trust_mode"><option v-for="(l, k) in TRUST_MODE" :key="k" :value="k">{{ l }}</option></select>
+      </label>
       <button class="btn" :disabled="action.loading.value">Добавить</button>
     </form>
     <div v-if="creds" class="notice creds">
@@ -113,7 +117,8 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
       </div>
     </div>
     <div class="row between">
-      <p class="muted small">Сторонний клиент — тариф, отдельный пул IP, автопауза при плохой базе. Свой бренд — только тревоги.</p>
+      <p class="muted small">Новые клиенты идут через стартовый пул IP. Хорошая оценка за месяц — переходят в доверенные (общие пулы),
+        плохая за неделю — обратно. Личный сервер — выше всего. «Всегда доверенный» — без автопаузы, только тревоги.</p>
       <button class="btn ghost" :disabled="action.loading.value" @click="score">Пересчитать оценки</button>
     </div>
     <p v-if="action.error.value" class="error">{{ action.error.value }}</p>
@@ -124,7 +129,8 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
       <template v-for="c in list.data.value" :key="c.id">
         <tr>
           <td>{{ c.id }}</td>
-          <td>{{ c.name }} <span v-if="!c.is_client" class="badge">свой</span><span v-if="c.own_nodes?.length" class="badge info">личный сервер</span></td>
+          <td>{{ c.name }} <span v-if="c.own_nodes?.length" class="badge info">личный сервер</span>
+            <span v-else class="badge" :class="{ ok: c.trust === 'trusted' }" :title="c.trust_mode === 'auto' ? 'по рейтингу' : 'закреплено'">{{ TRUST[c.trust] || c.trust }}{{ c.trust_mode === 'auto' ? '' : ', закреплён' }}</span></td>
           <td>{{ c.owner_email }}</td>
           <td>{{ STATUS[c.status] || c.status }}<div v-if="c.paused_reason" class="small muted">{{ c.paused_reason }}</div></td>
           <td :title="JSON.stringify(c.score_details || {})">{{ c.score ?? '—' }}</td>
@@ -149,7 +155,9 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
                     <option v-for="t in tariffs.data.value || []" :key="t.id" :value="t.id">{{ t.name }} — {{ rub(t.price_per_1000) }}/1000</option>
                   </select>
                 </label>
-                <label class="row small"><input v-model="form.is_client" type="checkbox" /> сторонний клиент</label>
+                <label>Доверие (сейчас: {{ TRUST[c.trust] || c.trust }})
+                  <select v-model="form.trust_mode"><option v-for="(l, k) in TRUST_MODE" :key="k" :value="k">{{ l }}</option></select>
+                </label>
               </div>
               <div v-if="c.own_nodes?.length" class="row wrap own">
                 <span class="badge info">личный сервер</span>

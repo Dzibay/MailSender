@@ -256,7 +256,7 @@ INSERT INTO ip_pools (name, description) VALUES
     ('transactional', 'Транзакционные письма: входы, коды, уведомления'),
     ('bulk', 'Массовые рассылки'),
     ('spare', 'Запасные IP'),
-    ('clients', 'Сторонние клиенты')
+    ('clients', 'Стартовый: новые и сомнительные клиенты')
 ON CONFLICT (name) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS ip_addresses (
@@ -532,7 +532,7 @@ CREATE TABLE IF NOT EXISTS tariffs (
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_client BOOLEAN NOT NULL DEFAULT FALSE;  -- сторонний клиент (не свой бренд)
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_client BOOLEAN NOT NULL DEFAULT FALSE;  -- устарело: вместо него trust / trust_mode
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS tariff_id BIGINT REFERENCES tariffs (id) ON DELETE SET NULL;
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS balance NUMERIC(14, 4) NOT NULL DEFAULT 0;  -- рубли
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
@@ -540,6 +540,19 @@ ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score INT;                   
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score_details JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score_at TIMESTAMPTZ;
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS limit_grown_at TIMESTAMPTZ;
+
+-- Уровень доверия: start — стартовый пул (новые и сомнительные), trusted — общие пулы потоков.
+-- trust_mode: auto — по рейтингу (clients.update_trust), start / trusted — закреплено админом.
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS trust TEXT;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS trust_mode TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS trust_at TIMESTAMPTZ;
+UPDATE organizations SET trust = CASE WHEN is_client THEN 'start' ELSE 'trusted' END,
+                         trust_mode = CASE WHEN is_client THEN 'auto' ELSE 'trusted' END
+ WHERE trust IS NULL;   -- один раз: свои бренды — закреплены доверенными, сторонние — со стартового
+ALTER TABLE organizations ALTER COLUMN trust SET DEFAULT 'start';
+ALTER TABLE organizations ALTER COLUMN trust SET NOT NULL;
+UPDATE ip_pools SET description = 'Стартовый: новые и сомнительные клиенты' WHERE name = 'clients';
+DELETE FROM app_settings WHERE key = 'clients_pool_enabled';   -- стартовый пул теперь по уровню доверия
 
 -- Движение денег: пополнение, списание за письма (одна строка на клиента в сутки), ручная правка
 CREATE TABLE IF NOT EXISTS org_ledger (
@@ -588,7 +601,9 @@ INSERT INTO app_settings (key, value) VALUES
     ('rspamd_url', ''), ('rspamd_reject_score', '10'),
     ('review_daily_limit', '100'), ('client_start_limit', '1000'),
     ('client_limit_growth_pct', '50'), ('client_limit_max', '200000'), ('client_good_score', '90'),
-    ('clients_pool_enabled', '1'), ('default_tariff_id', ''),
+    ('default_tariff_id', ''),
+    ('trust_min_days', '14'), ('trust_min_delivered', '2000'), ('trust_min_score', '90'),
+    ('trust_drop_score', '70'), ('trust_drop_min_sent', '100'),
     ('yookassa_shop_id', ''), ('yookassa_secret_key', ''), ('yookassa_vat_code', '1'), ('topup_min_rub', '100')
 ON CONFLICT (key) DO NOTHING;
 

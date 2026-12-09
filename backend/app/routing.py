@@ -146,10 +146,11 @@ def build_node_config(conn, node: str) -> dict:
         if usable(own_exit(o)):
             own_orgs.add(o)
             extra.append({"stream": "*", "provider": "*", "org": o, "exits": [{"name": own_exit(o), "weight": 1}]})
-    # сторонние клиенты — в отдельный пул «clients» (после их собственных правил), чтобы не портили IP своих брендов
-    if get_setting("clients_pool_enabled", "1") == "1" and usable("clients"):
+    # стартовый уровень доверия (новые и сомнительные) — в стартовый пул «clients» после собственных правил клиента,
+    # чтобы не портили общие IP. Пул пуст или выключен — идут в пулы потоков, как доверенные.
+    if usable("clients"):
         extra += [{"stream": "*", "provider": "*", "org": o["id"], "exits": [{"name": "clients", "weight": 1}]}
-                  for o in conn.execute("SELECT id FROM organizations WHERE is_client ORDER BY id").fetchall()
+                  for o in conn.execute("SELECT id FROM organizations WHERE trust = 'start' ORDER BY id").fetchall()
                   if o["id"] not in own_orgs]
     routes[at:at] = extra
 
