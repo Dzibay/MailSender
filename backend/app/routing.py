@@ -1,7 +1,9 @@
 """Выходы и маршруты (этап 4).
 
 Выход — имя пула в KumoMTA, через который уходит письмо:
-  • поток целиком: transactional, bulk, clients, spare (все IP этого пула);
+  • пул целиком (все его IP): уровень × поток —
+    основной transactional / bulk (проверенные клиенты), стартовый start-* (новые и сомнительные),
+    запасной spare-* (куда уходят письма, которые основной не может отправить);
   • один IP: ip-1-2-3-4;
   • внешний сервис: ext-<имя> (SMTP-релей с логином).
 Правила routing_rules (поток × провайдер × клиент → выходы с весами) и потолки прогрева уходят на узлы
@@ -22,7 +24,19 @@ from app.db import pool
 from app.errors import DomainError
 from app.token_crypto import decrypt_secret, encrypt_secret
 
-STREAM_POOLS = ("transactional", "bulk", "clients", "spare")
+STREAMS = ("transactional", "bulk")
+STREAM_POOLS = ("transactional", "bulk", "start-transactional", "start-bulk", "spare-transactional", "spare-bulk")
+POOL_TITLES = {
+    "transactional": "Основной · транзакционный", "bulk": "Основной · массовый",
+    "start-transactional": "Стартовый · транзакционный", "start-bulk": "Стартовый · массовый",
+    "spare-transactional": "Запасной · транзакционный", "spare-bulk": "Запасной · массовый",
+}
+
+
+def other_stream(stream: str) -> str:
+    return "bulk" if stream == "transactional" else "transactional"
+
+
 PROVIDERS = ("google", "mailru", "yandex", "outlook")
 
 # Провайдер по домену получателя (этап 5 дополнит определением по MX)
@@ -146,13 +160,21 @@ def build_node_config(conn, node: str) -> dict:
         if usable(own_exit(o)):
             own_orgs.add(o)
             extra.append({"stream": "*", "provider": "*", "org": o, "exits": [{"name": own_exit(o), "weight": 1}]})
-    # стартовый уровень доверия (новые и сомнительные) — в стартовый пул «clients» после собственных правил клиента,
-    # чтобы не портили общие IP. Пул пуст или выключен — идут в пулы потоков, как доверенные.
-    if usable("clients"):
-        extra += [{"stream": "*", "provider": "*", "org": o["id"], "exits": [{"name": "clients", "weight": 1}]}
-                  for o in conn.execute("SELECT id FROM organizations WHERE trust = 'start' ORDER BY id").fetchall()
+    # стартовый уровень доверия (новые и сомнительные) — в стартовые пулы своего потока после собственных правил
+    # клиента, чтобы не портили основные IP. Пул потока пуст — стартовый пул другого потока; оба пусты — основные.
+    start_orgs = [o["id"] for o in conn.execute("SELECT id FROM organizations WHERE trust = 'start' ORDER BY id")
                   if o["id"] not in own_orgs]
+    for stream in STREAMS:
+        name = next((p for p in (f"start-{stream}", f"start-{other_stream(stream)}") if usable(p)), None)
+        if name:
+            extra += [{"stream": stream, "provider": "*", "org": o, "exits": [{"name": name, "weight": 1}]}
+                      for o in start_orgs]
     routes[at:at] = extra
+    # основной пул потока пуст — письма потока идут основным пулом другого потока (а не ждут в очереди)
+    for stream in STREAMS:
+        if not usable(stream) and usable(other_stream(stream)):
+            routes.append({"stream": stream, "provider": "*", "org": 0,
+                           "exits": [{"name": other_stream(stream), "weight": 1}]})
 
     # блоки и тормоза умной отправки: выход × провайдер
     blocks, throttles = smart.node_blocks(conn)
@@ -160,7 +182,16 @@ def build_node_config(conn, node: str) -> dict:
         cur = limits.setdefault(exit_name, {})
         for prov, n in per.items():
             cur[prov] = min(cur[prov], n) if cur.get(prov) else n
-    failover = get_setting("failover_exit", "spare").strip()
+    # запасной выход у каждого потока свой; он нужен только основным пулам и их IP —
+    # стартовые, запасные и личные выходы письма не перекидывают
+    failover_streams = {}
+    for stream in STREAMS:
+        f = get_setting(f"failover_{stream}", f"spare-{stream}").strip()
+        failover_streams[stream] = f if f and usable(f) else ""
+    failover_of = {p: failover_streams.get(p, "") for p in STREAM_POOLS}
+    for r in ips:
+        failover_of[ip_exit(r["ip"])] = failover_streams.get(r["pool"], "")
+    failover_of.update({own_exit(o): "" for o in own_orgs})
     try:
         attempts = max(int(get_setting("failover_attempts", "3")), 1)
     except ValueError:
@@ -170,7 +201,9 @@ def build_node_config(conn, node: str) -> dict:
                         **{d: p for p, ds in PROVIDER_DOMAINS.items() for d in ds}}
     return {"sources": sources, "pools": pools, "externals": externals, "routes": routes, "limits": limits,
             "domain_providers": domain_providers, "mx_providers": MX_SUFFIXES, "blocks": blocks,
-            "failover": failover if failover and usable(failover) else "", "failover_attempts": attempts}
+            "failover_of": failover_of, "failover_streams": failover_streams,
+            "failover": failover_streams["transactional"],   # для узлов со старой политикой
+            "failover_attempts": attempts}
 
 
 def own_exit(org_id: int) -> str:
@@ -301,7 +334,7 @@ def exits_overview() -> dict:
     exits = []
     for name in STREAM_POOLS:
         members = [ip_exit(a["ip"]) for a in ips if a["pool"] == name and a["status"] in ("warmup", "active")]
-        exits.append({"exit": name, "kind": "pool", "title": f"пул {name}", "status": "active" if members else "empty",
+        exits.append({"exit": name, "kind": "pool", "title": POOL_TITLES.get(name, name), "status": "active" if members else "empty",
                       "members": members})
     for o in owners:
         name = own_exit(o["id"])

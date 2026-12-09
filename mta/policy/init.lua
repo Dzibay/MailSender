@@ -322,6 +322,21 @@ local function is_blocked(cfg, exit_name, provider)
   return b ~= nil and (b[provider] or b['*']) and true or false
 end
 
+-- Запасной выход: backend присылает failover_of[выход] (основные пулы и их IP → запасной пул своего потока,
+-- стартовые, запасные и личные — без запасного) и failover_streams[поток] для остальных выходов.
+-- Старый backend присылал одну строку failover — она остаётся последним вариантом.
+local function failover_for(cfg, exit_name, stream)
+  local map = cfg.failover_of
+  if type(map) == 'table' and exit_name and map[exit_name] ~= nil then
+    return map[exit_name]
+  end
+  local by_stream = cfg.failover_streams
+  if type(by_stream) == 'table' and stream and by_stream[stream] ~= nil then
+    return by_stream[stream]
+  end
+  return cfg.failover or ''
+end
+
 local function not_blocked(cfg, exits, provider)
   local out = {}
   for _, e in ipairs(exits or {}) do
@@ -492,8 +507,9 @@ kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
   end
   local provider = provider_of(cfg, domain)
   -- весь выход снят у этого провайдера — сразу запасной
-  if is_blocked(cfg, pool_name, provider) and (cfg.failover or '') ~= '' then
-    pool_name = cfg.failover
+  local spare = failover_for(cfg, pool_name, nil)
+  if is_blocked(cfg, pool_name, provider) and spare ~= '' then
+    pool_name = spare
   end
   local ext = exts[pool_name]
   local egress_pool = pool_name
@@ -522,7 +538,7 @@ kumo.on('get_egress_pool', function(name)
   local entries = cfg.pools[base]
   if provider then
     entries = not_blocked(cfg, entries, provider)
-    local failover = cfg.failover or ''
+    local failover = failover_for(cfg, base, nil)
     if #entries == 0 and failover ~= '' and failover ~= base and string.sub(failover, 1, 4) ~= 'ext-' then
       entries = not_blocked(cfg, cfg.pools[failover], provider)   -- все IP выхода сняты — запасной пул
     end
@@ -601,19 +617,21 @@ end)
 
 -- ---------- Запасной выход ----------
 -- Письмо несколько раз подряд получило временный отказ — переводим его на запасной выход (настройка
--- «failover_exit» в админке). Переход один раз: дальше письмо живёт по обычным повторам.
+-- «Запасной выход» своего потока в админке). Переход один раз: дальше письмо живёт по обычным повторам.
 kumo.on('requeue_message', function(msg)
   local ok, cfg = pcall(node_config)
-  if not ok or (cfg.failover or '') == '' then
+  if not ok then
     return
   end
-  if msg:get_meta 'pch_relay' or msg:get_meta 'pch_failover' or msg:get_meta 'tenant' == cfg.failover then
+  local tenant = msg:get_meta 'tenant' or ''
+  local failover = failover_for(cfg, tenant, msg:get_meta 'pch_stream')
+  if failover == '' or msg:get_meta 'pch_relay' or msg:get_meta 'pch_failover' or tenant == failover then
     return
   end
   if msg:num_attempts() < (cfg.failover_attempts or 3) then
     return
   end
-  msg:set_meta('pch_failover', msg:get_meta 'tenant' or '')
-  msg:set_meta('pch_exit', cfg.failover)
-  msg:set_meta('tenant', cfg.failover)
+  msg:set_meta('pch_failover', tenant)
+  msg:set_meta('pch_exit', failover)
+  msg:set_meta('tenant', failover)
 end)

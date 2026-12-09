@@ -248,15 +248,17 @@ CREATE TABLE IF NOT EXISTS mta_nodes (
 
 CREATE TABLE IF NOT EXISTS ip_pools (
     id          BIGSERIAL PRIMARY KEY,
-    name        TEXT NOT NULL UNIQUE,               -- transactional | bulk | spare | clients
+    name        TEXT NOT NULL UNIQUE,               -- уровень × поток: transactional, bulk, start-*, spare-*
     description TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 INSERT INTO ip_pools (name, description) VALUES
-    ('transactional', 'Транзакционные письма: входы, коды, уведомления'),
-    ('bulk', 'Массовые рассылки'),
-    ('spare', 'Запасные IP'),
-    ('clients', 'Стартовый: новые и сомнительные клиенты')
+    ('transactional', 'Основной · транзакционный: проверенные клиенты, входы, коды, уведомления'),
+    ('bulk', 'Основной · массовый: рассылки проверенных клиентов'),
+    ('start-transactional', 'Стартовый · транзакционный: новые и сомнительные клиенты'),
+    ('start-bulk', 'Стартовый · массовый: рассылки новых и сомнительных клиентов'),
+    ('spare-transactional', 'Запасной · транзакционный: сюда уходят письма, если основной не принимают'),
+    ('spare-bulk', 'Запасной · массовый: сюда уходят рассылки, если основной не принимают')
 ON CONFLICT (name) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS ip_addresses (
@@ -464,7 +466,6 @@ INSERT INTO app_settings (key, value) VALUES
     ('smart_block_min', '3'),           -- минимум ответов «блок» за 15 минут
     ('smart_throttle_min', '10'),       -- минимум ответов «слишком быстро» (421/4.7.x) за 15 минут
     ('failover_attempts', '3'),         -- после стольких временных отказов письмо уходит через запасной выход
-    ('failover_exit', 'spare'),         -- запасной выход
     ('warmup_auto', '1'),               -- автоматический прогрев раз в сутки
     ('warmup_growth_pct', '30'),        -- рост потолков при хороших показателях
     ('warmup_target_per_hour', '1000')  -- все потолки IP выше — IP прогрет, статус «в работе»
@@ -551,7 +552,6 @@ UPDATE organizations SET trust = CASE WHEN is_client THEN 'start' ELSE 'trusted'
  WHERE trust IS NULL;   -- один раз: свои бренды — закреплены доверенными, сторонние — со стартового
 ALTER TABLE organizations ALTER COLUMN trust SET DEFAULT 'start';
 ALTER TABLE organizations ALTER COLUMN trust SET NOT NULL;
-UPDATE ip_pools SET description = 'Стартовый: новые и сомнительные клиенты' WHERE name = 'clients';
 DELETE FROM app_settings WHERE key = 'clients_pool_enabled';   -- стартовый пул теперь по уровню доверия
 
 -- Движение денег: пополнение, списание за письма (одна строка на клиента в сутки), ручная правка
@@ -668,3 +668,41 @@ CREATE TABLE IF NOT EXISTS server_installs (
 ALTER TABLE mta_nodes ADD COLUMN IF NOT EXISTS org_id BIGINT REFERENCES organizations (id) ON DELETE SET NULL;
 -- личный сервер недоступен: wait — письма ждут в очереди; shared — уходят по общей схеме
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS own_fallback TEXT NOT NULL DEFAULT 'wait';
+
+-- ---------- Пулы: уровень (основной / стартовый / запасной) × поток (транзакционный / массовый) ----------
+-- Было: clients (стартовый) и spare (запасной) общие на оба потока — их IP уходят в транзакционные половины.
+UPDATE ip_pools SET description = 'Основной · транзакционный: проверенные клиенты, входы, коды, уведомления'
+ WHERE name = 'transactional';
+UPDATE ip_pools SET description = 'Основной · массовый: рассылки проверенных клиентов' WHERE name = 'bulk';
+UPDATE ip_addresses SET pool_id = (SELECT id FROM ip_pools WHERE name = 'start-transactional')
+ WHERE pool_id = (SELECT id FROM ip_pools WHERE name = 'clients');
+UPDATE ip_addresses SET pool_id = (SELECT id FROM ip_pools WHERE name = 'spare-transactional')
+ WHERE pool_id = (SELECT id FROM ip_pools WHERE name = 'spare');
+UPDATE server_installs SET pool = 'start-transactional' WHERE pool = 'clients';
+UPDATE server_installs SET pool = 'spare-transactional' WHERE pool = 'spare';
+UPDATE routing_rules r SET exits = (
+    SELECT COALESCE(jsonb_agg(CASE e->>'exit'
+               WHEN 'clients' THEN jsonb_set(e, '{exit}', '"start-transactional"')
+               WHEN 'spare' THEN jsonb_set(e, '{exit}', '"spare-transactional"')
+               ELSE e END), '[]'::jsonb)
+      FROM jsonb_array_elements(r.exits) e)
+ WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(r.exits) e WHERE e->>'exit' IN ('clients', 'spare'));
+DELETE FROM ip_pools WHERE name IN ('clients', 'spare');
+-- запасной выход теперь свой у каждого потока
+INSERT INTO app_settings (key, value)
+SELECT 'failover_transactional', CASE value WHEN 'spare' THEN 'spare-transactional'
+                                            WHEN 'clients' THEN 'start-transactional' ELSE value END
+  FROM app_settings WHERE key = 'failover_exit'
+ON CONFLICT (key) DO NOTHING;
+INSERT INTO app_settings (key, value)
+SELECT 'failover_bulk', CASE value WHEN 'spare' THEN 'spare-bulk' WHEN 'clients' THEN 'start-bulk' ELSE value END
+  FROM app_settings WHERE key = 'failover_exit'
+ON CONFLICT (key) DO NOTHING;
+DELETE FROM app_settings WHERE key = 'failover_exit';
+INSERT INTO app_settings (key, value) VALUES
+    ('failover_transactional', 'spare-transactional'), ('failover_bulk', 'spare-bulk'),
+    ('new_client_trust', 'start'),   -- куда попадают новые клиенты: start | trusted
+    ('trust_auto', '1')              -- переводить клиентов между уровнями по рейтингу
+ON CONFLICT (key) DO NOTHING;
+-- trust_mode: auto — уровень меняет рейтинг, manual — уровень закреплён админом
+UPDATE organizations SET trust_mode = 'manual' WHERE trust_mode IN ('start', 'trusted');

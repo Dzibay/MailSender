@@ -20,7 +20,7 @@ const COLORS = { transactional: '#1F5EFF', bulk: '#0F9D8A' }
 const data = computed(() => flow.data.value)
 const exitsByName = computed(() => Object.fromEntries((data.value?.exits || []).map((e) => [e.exit, e])))
 const visibleExits = computed(() => (data.value?.exits || []).filter((e) =>
-  !props.compact || e.kind === 'ext' || e.ips.length || linked.value.has(e.exit) || e.exit === data.value.failover))
+  !props.compact || e.kind === 'ext' || e.ips.length || linked.value.has(e.exit) || spareOf(e.exit).length))
 const linked = computed(() => new Set((data.value?.streams || []).flatMap((s) => s.links.map((l) => l.exit))))
 
 const share = (s, l) => {
@@ -182,10 +182,13 @@ async function removeEdit() {
   if (await save(s, normalize(left), `${s.title}: выход «${exitTitle(edit.exit)}» убран, его доля разделена между остальными.`)) edit.stream = null
 }
 
-// ---------- запасной выход ----------
-async function setFailover(exit) {
-  if (await action.run(() => adminApi.setFailover(exit))) {
-    notice.value = exit ? `Запасной выход — «${exitTitle(exit)}».` : 'Запасной выход выключен.'
+// ---------- запасной выход: свой у каждого потока ----------
+const STREAM_TITLES = { transactional: 'транзакционных', bulk: 'массовых' }
+const spareOf = (exit) => Object.entries(data.value?.failover || {}).filter(([, v]) => v === exit).map(([k]) => k)
+async function setFailover(stream, exit) {
+  if (await action.run(() => adminApi.setFailover(stream, exit))) {
+    notice.value = exit ? `Запасной выход ${STREAM_TITLES[stream]} — «${exitTitle(exit)}».`
+      : `Запасной выход ${STREAM_TITLES[stream]} выключен.`
     flow.run()
   }
 }
@@ -213,8 +216,8 @@ async function ipDrop(pool) {
     <div v-if="data" class="flow-bar row wrap">
       <span class="muted small"><Icon name="route" :size="15" /> Тяните от точки <span class="port-mini"></span> потока к выходу, чтобы направить туда часть писем. Нажмите на долю, чтобы изменить.</span>
       <span class="grow"></span>
-      <label class="inline small">Запасной выход
-        <select :value="data.failover" @change="setFailover($event.target.value)">
+      <label v-for="(t, k) in STREAM_TITLES" :key="k" class="inline small">Запасной {{ t }}
+        <select :value="data.failover?.[k] || ''" @change="setFailover(k, $event.target.value)">
           <option value="">нет</option>
           <option v-for="e in data.exits.filter((x) => x.kind !== 'own')" :key="e.exit" :value="e.exit">{{ e.title }}</option>
         </select>
@@ -254,7 +257,7 @@ async function ipDrop(pool) {
             <div class="row between">
               <b><Icon :name="e.kind === 'ext' ? 'external' : 'server'" :size="16" /> {{ e.title }}</b>
               <span class="row" style="gap: 6px">
-                <span v-if="e.exit === data.failover" class="badge warn">запасной</span>
+                <span v-if="spareOf(e.exit).length" class="badge warn">запасной {{ spareOf(e.exit).map((k) => STREAM_TITLES[k]).join(', ') }}</span>
                 <span v-if="e.blocks.length" class="badge bad">блок: {{ e.blocks.map((b) => b.provider).join(', ') }}</span>
                 <span class="muted small">{{ e.hour }}/ч</span>
               </span>

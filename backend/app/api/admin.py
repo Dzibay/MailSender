@@ -32,7 +32,8 @@ class ClientIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=200)
     org_name: str = Field(min_length=2, max_length=120)
-    trust_mode: str = "auto"   # auto — стартовый пул и рост по рейтингу; start / trusted — закрепить уровень
+    trust: str | None = None   # start | trusted; None — как в настройке new_client_trust
+    trust_mode: str = "auto"   # auto — уровень меняет рейтинг; manual — закреплён
 
 
 class ClientUpdateIn(BaseModel):
@@ -40,7 +41,8 @@ class ClientUpdateIn(BaseModel):
     status: str | None = None
     paused_reason: str = Field(default="", max_length=300)
     daily_limit: int | None = Field(default=None, ge=0, le=10_000_000)
-    trust_mode: str | None = None   # auto | start | trusted
+    trust: str | None = None        # start | trusted — перевод между уровнями
+    trust_mode: str | None = None   # auto | manual
     tariff_id: int | None = None
     note: str | None = Field(default=None, max_length=1000)
     own_fallback: str | None = None   # личный сервер недоступен: wait | shared
@@ -110,9 +112,9 @@ def clients() -> list[dict]:
 @protected.post("/clients")
 def create_client(body: ClientIn, request: Request) -> dict:
     result = accounts.create_account(body.email, body.password, body.org_name, status="active",
-                                     trust_mode=body.trust_mode)
-    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email, "trust_mode": body.trust_mode},
-                     ip=_ip(request))
+                                     trust=body.trust, trust_mode=body.trust_mode)
+    audit.log_action("client.create", f"org:{result['org_id']}",
+                     {"email": body.email, "trust": result["trust"], "trust_mode": body.trust_mode}, ip=_ip(request))
     return result
 
 
@@ -913,7 +915,8 @@ SETTINGS = {
     "smart_block_hours": "…на сколько часов снимать выход при блоке",
     "smart_block_min": "…сколько ответов «блок/спам» за 15 минут нужно для снятия",
     "smart_throttle_min": "…сколько ответов «слишком быстро» за 15 минут нужно для тормоза",
-    "failover_exit": "Запасной выход (пул или ext-…), куда уходят письма после нескольких неудачных попыток",
+    "failover_transactional": "Запасной выход транзакционных писем (пул или ext-…), если основной не принимают",
+    "failover_bulk": "Запасной выход рассылок (пул или ext-…), если основной не принимают",
     "failover_attempts": "…после скольких временных отказов переводить письмо на запасной выход",
     "warmup_auto": "Автопрогрев IP: раз в сутки поднимать потолки при хороших показателях (1/0)",
     "warmup_growth_pct": "…на сколько процентов поднимать потолок за сутки",
@@ -933,6 +936,8 @@ SETTINGS = {
     "client_limit_growth_pct": "Рост лимита хорошего клиента за сутки, %",
     "client_limit_max": "…до какого лимита растить автоматически",
     "client_good_score": "…минимальная оценка клиента (0–100) для роста лимита",
+    "new_client_trust": "Новые клиенты попадают в пулы: start — стартовые, trusted — основные",
+    "trust_auto": "Переводить клиентов между стартовыми и основными пулами по рейтингу (1/0)",
     "trust_min_days": "Доверие: в стартовом пуле не меньше, дней (с регистрации)",
     "trust_min_delivered": "…и доставлено за 30 дней не меньше, писем",
     "trust_min_score": "…и оценка за 30 дней не ниже (0–100) — тогда в доверенные",
@@ -1007,6 +1012,7 @@ class FlowIn(BaseModel):
 
 
 class FailoverIn(BaseModel):
+    stream: str = Field(default="transactional", max_length=20)
     exit: str = Field(default="", max_length=80)
 
 
@@ -1075,8 +1081,8 @@ def flow() -> dict:
 
 @protected.post("/flow/failover")
 def flow_failover(body: FailoverIn, request: Request) -> dict:
-    servers.set_failover(body.exit)
-    audit.log_action("flow.failover", body.exit or "(нет)", ip=_ip(request))
+    servers.set_failover(body.stream, body.exit)
+    audit.log_action("flow.failover", body.stream, {"exit": body.exit or "(нет)"}, ip=_ip(request))
     return {"ok": True}
 
 

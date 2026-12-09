@@ -5,7 +5,7 @@
   узел и его IP — выключенными. В работу узел попадает кнопкой «На прогрев», когда DNS и сертификат готовы.
 • Схема потоков: поток (transactional / bulk) → выходы (пулы IP, внешние SMTP) с долями. Это общие правила
   routing_rules (провайдер «*», без клиента); точные правила остаются на вкладке «Правила и блоки».
-  Запасной выход — настройка failover_exit.
+  Запасной выход — свой у каждого потока: настройки failover_transactional и failover_bulk.
 """
 import io
 import ipaddress
@@ -32,8 +32,7 @@ log = logging.getLogger("app.servers")
 
 REMOTE_DIR = "/opt/pochtar-mta"
 STREAMS = {"transactional": "Транзакционные", "bulk": "Массовые"}
-POOL_TITLES = {"transactional": "Пул «транзакционный»", "bulk": "Пул «массовый»", "spare": "Запасной пул",
-               "clients": "Стартовый пул (новые и сомнительные клиенты)"}
+POOL_TITLES = routing.POOL_TITLES
 STEPS = [
     ("connect", "Подключение по SSH"),
     ("system", "Проверка сервера"),
@@ -482,8 +481,8 @@ def flow() -> dict:
                       "host": f"{e['host']}:{e['port']}", "status": "active" if e["enabled"] else "paused",
                       "daily_limit": e["daily_limit"], "check_ok": e["last_check_ok"], "hour": hour.get(name, 0),
                       "blocks": blocked.get(name, [])})
-    return {"streams": streams, "exits": exits, "failover": get_setting("failover_exit", "spare").strip(),
-            "precise_rules": precise}
+    failover = {k: get_setting(f"failover_{k}", f"spare-{k}").strip() for k in STREAMS}
+    return {"streams": streams, "exits": exits, "failover": failover, "precise_rules": precise}
 
 
 def save_stream_links(stream: str, links: list[dict]) -> dict:
@@ -497,14 +496,16 @@ def save_stream_links(stream: str, links: list[dict]) -> dict:
                              rule["note"] if rule else "схема потоков")
 
 
-def set_failover(exit_name: str) -> None:
+def set_failover(stream: str, exit_name: str) -> None:
+    if stream not in STREAMS:
+        raise DomainError("invalid", 422)
     if exit_name:
         with pool.connection() as conn:
             if exit_name not in routing.known_exits(conn):
                 raise DomainError("unknown_exit", 422)
             if exit_name in routing.owned_exits(conn):   # запасной выход общий для всех — не личный сервер
                 raise DomainError("exit_not_for_org", 422)
-    set_settings({"failover_exit": exit_name})
+    set_settings({f"failover_{stream}": exit_name})
 
 
 # ---------- Главная админки ----------

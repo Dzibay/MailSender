@@ -30,22 +30,26 @@ def create_user(conn, email: str, password: str, *, verified: bool = False) -> i
 
 
 def create_account(email: str, password: str, org_name: str, *, status: str = "review",
-                   trust_mode: str = "auto") -> dict:
+                   trust: str | None = None, trust_mode: str = "auto") -> dict:
     """Новая организация + её владелец. status='active' — когда клиента заводит админ (почта считается проверенной).
-    trust_mode: auto — начинает со стартового пула и растёт по рейтингу; start / trusted — уровень закреплён."""
-    from app.clients import TRUST_MODES, setup_new_client  # noqa: PLC0415
-    if trust_mode not in TRUST_MODES:
+    trust: start — стартовые пулы, trusted — основные; None — как в настройке new_client_trust.
+    trust_mode: auto — дальше уровень меняет рейтинг; manual — закреплён."""
+    from app.clients import TRUST_LEVELS, TRUST_MODES, setup_new_client  # noqa: PLC0415
+    from app.settings_store import get_setting  # noqa: PLC0415
+    if trust is None:
+        trust = get_setting("new_client_trust", "start").strip()
+        trust = trust if trust in TRUST_LEVELS else "start"
+    if trust not in TRUST_LEVELS or trust_mode not in TRUST_MODES:
         raise DomainError("invalid", 422)
-    trust = "start" if trust_mode == "auto" else trust_mode
     with pool.connection() as conn, conn.transaction():
         uid = create_user(conn, email, password, verified=status == "active")
         org = conn.execute("""INSERT INTO organizations (name, status, trust, trust_mode, trust_at)
                               VALUES (%s, %s, %s, %s, NOW()) RETURNING id""",
                            (org_name.strip(), status, trust, trust_mode)).fetchone()
         conn.execute("INSERT INTO org_members (org_id, user_id, role) VALUES (%s, %s, 'owner')", (org["id"], uid))
-        if trust_mode != "trusted":     # закреплённым доверенным (свои бренды) стартовый лимит не ставим
+        if not (trust == "trusted" and trust_mode == "manual"):   # свои бренды — без стартового лимита
             setup_new_client(conn, org["id"])
-    return {"user_id": uid, "org_id": org["id"]}
+    return {"user_id": uid, "org_id": org["id"], "trust": trust}
 
 
 def login(email: str, password: str) -> dict:

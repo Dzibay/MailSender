@@ -121,7 +121,8 @@ const shares = (s) => {
           <div class="kv counts">
             <dt>Серверы на связи</dt><dd :class="{ danger: d.counts.nodes_alive < d.counts.nodes }">{{ d.counts.nodes_alive }} из {{ d.counts.nodes }}</dd>
             <dt>IP в работе и прогреве</dt><dd>{{ d.counts.ips }}</dd>
-            <dt>Запасной выход</dt><dd>{{ d.flow.failover ? exitTitle(d.flow.failover) : 'не задан' }}</dd>
+            <dt>Запасной · транзакц.</dt><dd>{{ d.flow.failover?.transactional ? exitTitle(d.flow.failover.transactional) : 'не задан' }}</dd>
+            <dt>Запасной · массовый</dt><dd>{{ d.flow.failover?.bulk ? exitTitle(d.flow.failover.bulk) : 'не задан' }}</dd>
             <dt>Клиентов</dt><dd>{{ d.counts.orgs }}</dd>
           </div>
         </div>

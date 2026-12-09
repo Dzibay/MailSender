@@ -23,7 +23,7 @@ export const adminApi = {
   nodeWarmup: (id, force = false) => post(`/api/admin/nodes/${id}/warmup`, { force }),
   flow: () => request('/api/admin/flow'),
   saveFlow: (stream, links) => post(`/api/admin/flow/${stream}`, { links }),
-  setFailover: (exit) => post('/api/admin/flow/failover', { exit }),
+  setFailover: (stream, exit) => post('/api/admin/flow/failover', { stream, exit }),
   setIpPool: (id, pool) => post(`/api/admin/infra/ips/${id}/pool`, { pool }),
   setNodeOwner: (id, orgId) => post(`/api/admin/nodes/${id}/owner`, { org_id: orgId }),
   clients: () => request('/api/admin/clients'),

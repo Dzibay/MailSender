@@ -14,7 +14,11 @@ const diagram = ref(null)
 onMounted(page.run)
 
 const d = computed(() => page.data.value)
-const POOLS = { transactional: 'Транзакционный', bulk: 'Массовый', clients: 'Стартовый (новые клиенты)', spare: 'Запасной' }
+const POOLS = {
+  transactional: 'Основной · транзакционный', bulk: 'Основной · массовый',
+  'start-transactional': 'Стартовый · транзакционный', 'start-bulk': 'Стартовый · массовый',
+  'spare-transactional': 'Запасной · транзакционный', 'spare-bulk': 'Запасной · массовый',
+}
 const STATUS = { queued: 'в очереди', running: 'ставим', done: 'готово', failed: 'ошибка' }
 const IP_STATUS = { warmup: 'прогрев', active: 'в работе', paused: 'пауза' }
 const alive = (n) => n.last_seen_at && Date.now() - new Date(n.last_seen_at).getTime() < 180_000

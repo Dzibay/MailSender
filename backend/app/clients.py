@@ -2,10 +2,11 @@
 допуск письма (статус, суточный лимит, баланс) — общий для HTTP API и SMTP.
 
 Уровни доверия (куда уходят письма):
-  start   — стартовый пул IP «clients»: новые и сомнительные клиенты, чтобы не портили общие IP;
-  trusted — общие пулы потоков (транзакционный / массовый);
+  start   — стартовые пулы (start-transactional / start-bulk): новые и сомнительные, чтобы не портили основные IP;
+  trusted — основные пулы потоков (transactional / bulk);
   личный сервер клиента — выше обоих, если настроен.
-Режим trust_mode: auto — уровень меняет рейтинг (update_trust), start / trusted — закреплён админом.
+Куда попадает новый клиент — настройка new_client_trust; админ переводит клиентов перетаскиванием на доске.
+Режим trust_mode: auto — уровень меняет рейтинг (update_trust, если trust_auto = 1), manual — закреплён админом.
 
 Оценка за сутки по письмам клиента:
   жёсткие отказы (адреса нет, домена нет, прочие 5xx) — плохая база адресов;
@@ -26,7 +27,8 @@ from app.settings_store import get_setting
 
 log = logging.getLogger("app.clients")
 STATUSES = ("review", "active", "paused", "blocked")
-TRUST_MODES = ("auto", "start", "trusted")
+TRUST_LEVELS = ("start", "trusted")
+TRUST_MODES = ("auto", "manual")
 HARD = ("no_mailbox", "bad_domain", "hard")
 INVALID = ("no_mailbox", "bad_domain")
 
@@ -122,7 +124,7 @@ def score_all() -> list[dict]:
             resolve_alert(f"org_bad:{m['id']}")
             continue
         text = f"Клиент «{m['name']}» (#{m['id']}): за сутки {m['sent']} писем, " + ", ".join(reasons)
-        if m["trust_mode"] != "trusted":
+        if not (m["trust_mode"] == "manual" and m["trust"] == "trusted"):
             with pool.connection() as conn:
                 # автопауза заодно возвращает клиента в стартовый пул (если уровень по рейтингу)
                 done = conn.execute(
@@ -146,11 +148,14 @@ def score_all() -> list[dict]:
 def update_trust() -> list[dict]:
     """Расписание воркера (раз в час): перевод между стартовым пулом и доверенными по рейтингу.
 
-    Повышение (start → trusted): клиент активен, с регистрации прошло не меньше trust_min_days дней,
+    Повышение (start → trusted): клиент активен, с регистрации и с последнего перевода прошло
+    не меньше trust_min_days дней,
     за 30 дней доставлено не меньше trust_min_delivered писем и оценка за 30 дней не ниже trust_min_score.
     Понижение (trusted → start): за 7 дней от trust_drop_min_sent писем и оценка ниже trust_drop_score.
-    Закреплённый админом уровень (trust_mode start / trusted) рейтинг не трогает.
+    Закреплённый админом уровень (trust_mode manual) рейтинг не трогает; trust_auto = 0 — автоперевод выключен.
     """
+    if get_setting("trust_auto", "1").strip() == "0":
+        return []
     min_days = _num("trust_min_days", 14)
     min_delivered = _num("trust_min_delivered", 2000)
     min_score = _num("trust_min_score", 90)
@@ -158,11 +163,10 @@ def update_trust() -> list[dict]:
     drop_min_sent = _num("trust_drop_min_sent", 100)
     changes = []
     with pool.connection() as conn:
-        # закреплённые — уровень равен режиму
-        conn.execute("""UPDATE organizations SET trust = trust_mode, trust_at = NOW()
-                        WHERE trust_mode IN ('start', 'trusted') AND trust <> trust_mode""")
         autos = {r["id"]: r for r in conn.execute(
-            """SELECT id, name, status, trust, created_at < NOW() - make_interval(days => %s) AS old_enough
+            """SELECT id, name, status, trust,
+                      GREATEST(created_at, COALESCE(trust_at, created_at)) < NOW() - make_interval(days => %s)
+                          AS old_enough
                FROM organizations WHERE trust_mode = 'auto'""", (int(min_days),)).fetchall()}
         if not autos:
             return changes
@@ -261,13 +265,16 @@ def update_client(org_id: int, data: dict) -> dict:
         fields.append("paused_reason = %s"); params.append(str(data.get("paused_reason") or "")[:300])  # noqa: E702
     if "daily_limit" in data:
         fields.append("daily_limit = %s"); params.append(max(int(data["daily_limit"]), 0))  # noqa: E702
+    if "trust" in data:   # перевод между стартовыми и основными пулами (перетаскивание на доске)
+        if data["trust"] not in TRUST_LEVELS:
+            raise DomainError("invalid", 422)
+        fields.append("trust_at = CASE WHEN trust <> %s THEN NOW() ELSE trust_at END")
+        params.append(data["trust"])
+        fields.append("trust = %s"); params.append(data["trust"])  # noqa: E702
     if "trust_mode" in data:
         if data["trust_mode"] not in TRUST_MODES:
             raise DomainError("invalid", 422)
         fields.append("trust_mode = %s"); params.append(data["trust_mode"])  # noqa: E702
-        if data["trust_mode"] != "auto":
-            fields.append("trust = %s"); params.append(data["trust_mode"])  # noqa: E702
-            fields.append("trust_at = NOW()")
     if "own_fallback" in data:
         if data["own_fallback"] not in ("wait", "shared"):
             raise DomainError("invalid", 422)
