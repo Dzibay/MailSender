@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, billing, credentials, domains, members, preflight, sending, stats, suppressions, webhooks
+from app import accounts, audit, billing, credentials, domains, members, preflight, scheduling, sending, stats, suppressions, templates, webhooks
 from app.db import pool
 from app.errors import DomainError
 from app.ratelimit import RateLimiter
@@ -536,3 +536,87 @@ def preflight_list(org_id: int, uid: int = Depends(require_web_user)) -> list[di
 def preflight_test(org_id: int, body: PreflightIn, uid: int = Depends(require_web_user)) -> dict:
     members.require_role(uid, org_id, "developer")
     return preflight.analyze(subject=body.subject, html=body.html, text=body.text)
+
+
+# ---------- Шаблоны писем и лучшее время ----------
+
+class TemplateIn(BaseModel):
+    slug: str = Field(max_length=64)
+    name: str = Field(max_length=120)
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=2_000_000)
+    text: str = Field(default="", max_length=2_000_000)
+    sample: dict = Field(default_factory=dict)
+    note: str = Field(default="", max_length=300)
+
+
+class TemplatePreviewIn(BaseModel):
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=2_000_000)
+    text: str = Field(default="", max_length=2_000_000)
+    variables: dict = Field(default_factory=dict)
+
+
+class TemplateVersionIn(BaseModel):
+    version: int = Field(ge=1)
+
+
+@router.get("/orgs/{org_id}/templates")
+def templates_list(org_id: int, uid: int = Depends(require_web_user)) -> list[dict]:
+    members.require_role(uid, org_id, "viewer")
+    return templates.list_templates(org_id)
+
+
+@router.post("/orgs/{org_id}/templates/preview")
+def template_preview(org_id: int, body: TemplatePreviewIn, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "viewer")
+    out = templates.render(body.subject, body.html, body.text, body.variables)
+    out["variables"] = templates.variables_of(body.subject, body.html, body.text)
+    return out
+
+
+@router.post("/orgs/{org_id}/templates")
+def template_create(org_id: int, body: TemplateIn, request: Request, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "developer")
+    out = templates.save_template(org_id, None, body.model_dump())
+    _log(uid, "template.create", org_id, {"id": out["id"], "slug": body.slug}, request)
+    return out
+
+
+@router.get("/orgs/{org_id}/templates/{template_id}")
+def template_get(org_id: int, template_id: int, version: int | None = None,
+                 uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "viewer")
+    return templates.get_template(template_id, org_id, version)
+
+
+@router.post("/orgs/{org_id}/templates/{template_id}")
+def template_save(org_id: int, template_id: int, body: TemplateIn, request: Request,
+                  uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "developer")
+    out = templates.save_template(org_id, template_id, body.model_dump())
+    _log(uid, "template.save", org_id, {"id": template_id, "version": out["version"]}, request)
+    return out
+
+
+@router.post("/orgs/{org_id}/templates/{template_id}/current")
+def template_current(org_id: int, template_id: int, body: TemplateVersionIn, request: Request,
+                     uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "developer")
+    out = templates.set_version(template_id, org_id, body.version)
+    _log(uid, "template.version", org_id, {"id": template_id, "version": body.version}, request)
+    return out
+
+
+@router.delete("/orgs/{org_id}/templates/{template_id}")
+def template_delete(org_id: int, template_id: int, request: Request, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "developer")
+    templates.delete_template(template_id, org_id)
+    _log(uid, "template.delete", org_id, {"id": template_id}, request)
+    return {"ok": True}
+
+
+@router.get("/orgs/{org_id}/best-hours")
+def best_hours(org_id: int, uid: int = Depends(require_web_user)) -> list[dict]:
+    members.require_role(uid, org_id, "viewer")
+    return scheduling.best_hours(org_id)

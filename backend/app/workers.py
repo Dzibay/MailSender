@@ -3,7 +3,7 @@ import os
 import socket
 import threading
 
-from app import billing, clients, codes, preflight, reputation, routing, smart, stats, webhooks
+from app import billing, clients, codes, preflight, reputation, routing, scheduling, smart, stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -46,6 +46,7 @@ SCHEDULES = {
     "grow_limits": (86400, clients.grow_limits),
     "payments_check": (600, billing.check_pending),
     "purge_preflight": (86400, preflight.purge_old),
+    "send_scheduled": (30, scheduling.release_due),
 }
 
 

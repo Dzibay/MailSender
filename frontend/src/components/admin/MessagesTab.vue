@@ -26,7 +26,7 @@ async function search(more = false) {
 }
 onMounted(() => search())
 
-const STATUS = { queued: 'в очереди', deferred: 'отложено', delivered: 'доставлено', bounced: 'отказ', failed: 'не отправлено' }
+const STATUS = { scheduled: 'запланировано', queued: 'в очереди', deferred: 'отложено', delivered: 'доставлено', bounced: 'отказ', failed: 'не отправлено' }
 const EVENT = {
   accepted: 'принято', injected: 'передано в MTA', received: 'принято MTA', delivered: 'доставлено',
   deferred: 'отложено', bounced: 'отказ', failed: 'не отправлено',

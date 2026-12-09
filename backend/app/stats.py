@@ -4,7 +4,8 @@ from datetime import datetime
 from app.alerts import raise_alert, resolve_alert
 from app.db import pool
 
-FIELDS = ("accepted", "delivered", "deferred", "bounced", "failed", "complained", "unsubscribed", "suppressed")
+FIELDS = ("accepted", "delivered", "deferred", "bounced", "failed", "complained", "unsubscribed", "suppressed",
+          "opened", "clicked")
 
 # Пороги тревог
 BOUNCE_RATE = 0.08      # доля отказов за последний час

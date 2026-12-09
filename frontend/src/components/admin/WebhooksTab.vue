@@ -14,6 +14,7 @@ const props = defineProps({
 const EVENTS = {
   delivered: 'доставлено', bounced: 'отказ', deferred: 'отложено', failed: 'не отправлено',
   complained: 'жалоба', unsubscribed: 'отписка', suppressed: 'адрес подавлен',
+  opened: 'открыто', clicked: 'переход по ссылке',
 }
 const DEFAULT = ['delivered', 'bounced', 'failed', 'complained', 'unsubscribed']
 

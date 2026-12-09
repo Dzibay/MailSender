@@ -7,6 +7,7 @@ DKIM-подпись, envelope-from (bounce-домен) и выбор IP дела
 import base64
 import json
 import logging
+import re
 import secrets
 import urllib.error
 import urllib.request
@@ -18,7 +19,7 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
-from app import billing, clients, preflight, stats, suppressions, unsubscribe, webhooks
+from app import billing, clients, preflight, scheduling, stats, suppressions, templates, tracking, unsubscribe, webhooks
 from app.config import settings
 from app.credentials import STREAMS
 from app.db import pool
@@ -116,10 +117,29 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
         raise DomainError("domain_not_verified", 422)
     if auth.get("allowed_domains") and from_domain not in auth["allowed_domains"]:
         raise DomainError("domain_not_allowed", 403)
+    # шаблон: тема и тело из сохранённой версии
+    tpl = None
+    if data.get("template"):
+        with pool.connection() as conn:
+            tpl = templates.resolve(conn, org_id, data["template"], data.get("template_version"))
+        data = {**data, "subject": tpl["subject"], "html": tpl["html"], "text": tpl["text"]}
+    if not str(data.get("subject") or "").strip():
+        raise DomainError("invalid", 422)
     if not data.get("html") and not data.get("text"):
         raise DomainError("empty_body", 422)
 
     recipients = data["to"]
+    base_vars = data.get("variables") or {}
+    use_vars = bool(tpl or base_vars or any(r.get("variables") for r in recipients))
+    track = data.get("track") or {}
+    send_at = scheduling.parse_send_at(data.get("send_at"))
+
+    def content_for(rcpt: dict) -> dict:
+        if not use_vars:
+            return {"subject": data["subject"], "html": data.get("html") or "", "text": data.get("text") or ""}
+        variables = {"email": rcpt["email"], "name": rcpt.get("name") or "", **base_vars, **(rcpt.get("variables") or {})}
+        return templates.render(data["subject"], data.get("html") or "", data.get("text") or "", variables)
+
     if not 1 <= len(recipients) <= MAX_RECIPIENTS:
         raise DomainError("too_many_recipients", 422)
     headers = data.get("headers") or {}
@@ -131,8 +151,9 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
 
     # массовая рассылка: проверка содержимого до приёма (результат кэшируется на сутки)
     if stream == "bulk" and paid:
-        check = preflight.check(org_id, subject=data["subject"], html=data.get("html") or "",
-                                text=data.get("text") or "", has_unsubscribe=bool(data.get("unsubscribe_url")))
+        sample = content_for(recipients[0])
+        check = preflight.check(org_id, subject=sample["subject"], html=sample["html"],
+                                text=sample["text"], has_unsubscribe=bool(data.get("unsubscribe_url")))
         if not check["ok"]:
             raise PreflightFailed(check)
 
@@ -150,6 +171,9 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
         if len(blocked) >= len({r["email"].strip().lower() for r in recipients}):
             raise DomainError("suppressed", 422)
         _check_limits(conn, org_id, len(recipients) - len(blocked))
+        when_by_email = {}
+        if send_at == "optimal":
+            when_by_email = scheduling.optimal_times(conn, org_id, [r["email"] for r in recipients])
         for rcpt in recipients:
             to_email = rcpt["email"].strip()
             if to_email.lower() in blocked:
@@ -161,30 +185,42 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
             if not unsub and stream == "bulk":
                 unsub = unsubscribe.url_for(public_id)   # массовым письмам отписка обязательна (Gmail, Mail.ru)
             link = unsub or unsubscribe.url_for(public_id)
+            content = content_for(rcpt)
+            html = _personalize(content["html"], link)
+            if track.get("opens") or track.get("clicks"):
+                html = tracking.rewrite(html, public_id, opens=bool(track.get("opens")),
+                                        clicks=bool(track.get("clicks")), skip=(link,))
+            when = when_by_email.get(to_email.lower()) if send_at == "optimal" else send_at
             raw = build_mime(public_id=public_id, org_id=org_id, stream=stream, from_email=from_email,
                              from_name=data["from"].get("name") or "", to_email=to_email,
-                             to_name=rcpt.get("name") or "", subject=data["subject"],
-                             html=_personalize(data.get("html") or "", link),
-                             text=_personalize(data.get("text") or "", link), reply_to=data.get("reply_to") or "",
+                             to_name=rcpt.get("name") or "", subject=content["subject"],
+                             html=html,
+                             text=_personalize(content["text"], link), reply_to=data.get("reply_to") or "",
                              headers=headers,
                              unsubscribe_url=unsub, exit_name=exit_name)
             if len(raw) > MAX_SIZE:
                 raise DomainError("too_large", 413)
             row = conn.execute(
                 """INSERT INTO messages (public_id, org_id, stream, source, api_key_id, idempotency_key, from_email,
-                          from_domain, to_email, to_domain, subject, tags, metadata, size_bytes)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
+                          from_domain, to_email, to_domain, subject, tags, metadata, size_bytes, status, send_at,
+                          template_id, template_version)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
                 (public_id, org_id, stream, source, auth.get("api_key_id"), idem, from_email, from_domain,
-                 to_email, _domain_of(to_email), _clean_header(data["subject"])[:500], tags, Jsonb(metadata), len(raw)),
+                 to_email, _domain_of(to_email), _clean_header(content["subject"])[:500], tags, Jsonb(metadata),
+                 len(raw), "scheduled" if when else "queued", when,
+                 tpl["template_id"] if tpl else None, tpl["version"] if tpl else None),
             ).fetchone()
             conn.execute("INSERT INTO message_bodies (message_id, raw) VALUES (%s, %s)", (row["id"], zlib.compress(raw)))
             conn.execute("INSERT INTO message_events (message_id, org_id, type) VALUES (%s, %s, 'accepted')",
                          (row["id"], org_id))
             stats.bump(conn, org_id, stream, "accepted")
-            to_inject.append(row["id"])
-            results.append({"id": public_id, "to": to_email, "status": "queued"})
+            if when:
+                results.append({"id": public_id, "to": to_email, "status": "scheduled", "send_at": when.isoformat()})
+            else:
+                to_inject.append(row["id"])
+                results.append({"id": public_id, "to": to_email, "status": "queued"})
         if paid:
-            billing.charge(conn, org_id, len(to_inject))   # не хватает денег — откат, no_balance
+            billing.charge(conn, org_id, sum(1 for r in results if r["id"]))   # не хватает денег — откат, no_balance
 
     for message_id in to_inject:
         if not inject(message_id):
@@ -222,7 +258,7 @@ def inject(message_id: int) -> bool:
     """True — письмо в очереди MTA (или уже было передано). False — повторить позже."""
     with pool.connection() as conn:
         row = conn.execute(
-            """SELECT m.id, m.org_id, m.to_email, m.from_domain, m.injected_at, d.bounce_host, b.raw
+            """SELECT m.id, m.org_id, m.to_email, m.from_domain, m.injected_at, m.send_at, d.bounce_host, b.raw
                FROM messages m JOIN message_bodies b ON b.message_id = m.id
                LEFT JOIN sending_domains d ON lower(d.domain) = m.from_domain
                WHERE m.id = %s""",
@@ -233,6 +269,8 @@ def inject(message_id: int) -> bool:
     if row["injected_at"] is not None:
         return True
     raw = zlib.decompress(row["raw"])
+    if row["send_at"] is not None:
+        raw = _fresh_date(raw)   # отложенное письмо: дата — момент отправки, а не приёма
     sender = f"bounce@{row['bounce_host'] or row['from_domain']}"
     for node in _mta_nodes():
         try:
@@ -251,6 +289,15 @@ def inject(message_id: int) -> bool:
     return False
 
 
+_DATE_RE = re.compile(rb"^Date: [^\r\n]*", re.M)
+
+
+def _fresh_date(raw: bytes) -> bytes:
+    head, sep, body = raw.partition(b"\r\n\r\n")
+    head = _DATE_RE.sub(b"Date: " + format_datetime(datetime.now(timezone.utc)).encode(), head, count=1)
+    return head + sep + body
+
+
 def _mark_failed(message_id: int, org_id: int, reason: str) -> None:
     with pool.connection() as conn:
         msg = conn.execute(
@@ -264,6 +311,9 @@ def _mark_failed(message_id: int, org_id: int, reason: str) -> None:
                      (message_id, org_id, reason))
         stats.bump(conn, org_id, msg["stream"], "failed")
         webhooks.emit(conn, org_id, "failed", msg)
+
+
+mark_failed = _mark_failed
 
 
 def inject_job(job: dict) -> dict:

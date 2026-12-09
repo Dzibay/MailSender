@@ -591,3 +591,39 @@ INSERT INTO app_settings (key, value) VALUES
     ('clients_pool_enabled', '1'), ('default_tariff_id', ''),
     ('yookassa_shop_id', ''), ('yookassa_secret_key', ''), ('yookassa_vat_code', '1'), ('topup_min_rub', '100')
 ON CONFLICT (key) DO NOTHING;
+
+-- ---------- Этап 8: шаблоны, отложенная отправка, открытия и клики ----------
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS send_at TIMESTAMPTZ;            -- отложенное письмо (status scheduled)
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS template_id BIGINT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS template_version INT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS opened_at TIMESTAMPTZ;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS clicked_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_messages_scheduled ON messages (send_at) WHERE status = 'scheduled';
+CREATE INDEX IF NOT EXISTS idx_messages_template ON messages (template_id, created_at) WHERE template_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_events_engaged ON message_events (org_id, occurred_at) WHERE type IN ('opened', 'clicked');
+ALTER TABLE stats_hourly ADD COLUMN IF NOT EXISTS opened INT NOT NULL DEFAULT 0;
+ALTER TABLE stats_hourly ADD COLUMN IF NOT EXISTS clicked INT NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS templates (
+    id          BIGSERIAL PRIMARY KEY,
+    org_id      BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    slug        TEXT NOT NULL,                      -- имя для API: "template": "welcome"
+    name        TEXT NOT NULL,
+    version     INT NOT NULL DEFAULT 0,             -- текущая версия
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_templates_slug ON templates (org_id, lower(slug));
+
+CREATE TABLE IF NOT EXISTS template_versions (
+    id          BIGSERIAL PRIMARY KEY,
+    template_id BIGINT NOT NULL REFERENCES templates (id) ON DELETE CASCADE,
+    version     INT NOT NULL,
+    subject     TEXT NOT NULL DEFAULT '',
+    html        TEXT NOT NULL DEFAULT '',
+    text        TEXT NOT NULL DEFAULT '',
+    sample      JSONB NOT NULL DEFAULT '{}'::jsonb, -- пример значений переменных для предпросмотра
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (template_id, version)
+);

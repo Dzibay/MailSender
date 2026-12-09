@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, billing, clients as clients_mod, credentials, domains, preflight, reputation, routing, sending, smart, stats, suppressions, system_mail, webhooks
+from app import accounts, audit, billing, clients as clients_mod, credentials, domains, preflight, reputation, routing, scheduling, sending, smart, stats, suppressions, system_mail, templates, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -180,6 +180,83 @@ def preflight_list(org_id: int | None = None) -> list[dict]:
 @protected.post("/preflight/test")
 def preflight_test(body: PreflightIn) -> dict:
     return preflight.analyze(subject=body.subject, html=body.html, text=body.text)
+
+
+# ---------- Шаблоны писем ----------
+
+class TemplateIn(BaseModel):
+    org_id: int | None = None
+    slug: str = Field(max_length=64)
+    name: str = Field(max_length=120)
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=2_000_000)
+    text: str = Field(default="", max_length=2_000_000)
+    sample: dict = Field(default_factory=dict)
+    note: str = Field(default="", max_length=300)
+
+
+class TemplatePreviewIn(BaseModel):
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=2_000_000)
+    text: str = Field(default="", max_length=2_000_000)
+    variables: dict = Field(default_factory=dict)
+
+
+class TemplateVersionIn(BaseModel):
+    version: int = Field(ge=1)
+
+
+@protected.get("/templates")
+def templates_list(org_id: int | None = None) -> list[dict]:
+    return templates.list_templates(org_id)
+
+
+@protected.post("/templates/preview")
+def template_preview(body: TemplatePreviewIn) -> dict:
+    out = templates.render(body.subject, body.html, body.text, body.variables)
+    out["variables"] = templates.variables_of(body.subject, body.html, body.text)
+    return out
+
+
+@protected.post("/templates")
+def template_create(body: TemplateIn, request: Request) -> dict:
+    if not body.org_id:
+        raise DomainError("invalid", 422)
+    out = templates.save_template(body.org_id, None, body.model_dump())
+    audit.log_action("template.create", f"org:{body.org_id}", {"id": out["id"], "slug": body.slug}, ip=_ip(request))
+    return out
+
+
+@protected.get("/templates/{template_id}")
+def template_get(template_id: int, version: int | None = None) -> dict:
+    return templates.get_template(template_id, None, version)
+
+
+@protected.post("/templates/{template_id}")
+def template_save(template_id: int, body: TemplateIn, request: Request) -> dict:
+    org_id = templates.get_template(template_id)["org_id"]
+    out = templates.save_template(org_id, template_id, body.model_dump())
+    audit.log_action("template.save", f"template:{template_id}", {"version": out["version"]}, ip=_ip(request))
+    return out
+
+
+@protected.post("/templates/{template_id}/current")
+def template_current(template_id: int, body: TemplateVersionIn, request: Request) -> dict:
+    out = templates.set_version(template_id, None, body.version)
+    audit.log_action("template.version", f"template:{template_id}", body.model_dump(), ip=_ip(request))
+    return out
+
+
+@protected.delete("/templates/{template_id}")
+def template_delete(template_id: int, request: Request) -> dict:
+    templates.delete_template(template_id, None)
+    audit.log_action("template.delete", f"template:{template_id}", {}, ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/best-hours")
+def best_hours(org_id: int) -> list[dict]:
+    return scheduling.best_hours(org_id)
 
 
 @protected.post("/clients/{org_id}/status")

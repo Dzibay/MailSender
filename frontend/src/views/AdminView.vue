@@ -3,6 +3,7 @@ import { reactive, ref, watch } from 'vue'
 import AccessTab from '../components/admin/AccessTab.vue'
 import ClientsTab from '../components/admin/ClientsTab.vue'
 import PreflightTab from '../components/admin/PreflightTab.vue'
+import TemplatesTab from '../components/admin/TemplatesTab.vue'
 import TariffsTab from '../components/admin/TariffsTab.vue'
 import DomainsTab from '../components/admin/DomainsTab.vue'
 import ExitsTab from '../components/admin/ExitsTab.vue'
@@ -73,7 +74,7 @@ const loaders = {
 watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immediate: true })
 
 const TABS = {
-  overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', tariffs: 'Тарифы', preflight: 'Проверка рассылок', domains: 'Домены', access: 'Доступы',
+  overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', tariffs: 'Тарифы', preflight: 'Проверка рассылок', templates: 'Шаблоны', domains: 'Домены', access: 'Доступы',
   messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
   exits: 'Выходы', queues: 'Очереди', reputation: 'Репутация', audit: 'Журнал действий', settings: 'Настройки',
 }
@@ -133,6 +134,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <ClientsTab v-if="tab === 'clients'" @changed="clients.run()" />
     <TariffsTab v-if="tab === 'tariffs'" />
     <PreflightTab v-if="tab === 'preflight'" />
+    <TemplatesTab v-if="tab === 'templates'" :orgs="clients.data.value || []" />
     <DomainsTab v-if="tab === 'domains'" :orgs="clients.data.value || []" />
     <AccessTab v-if="tab === 'access'" :orgs="clients.data.value || []" />
     <MessagesTab v-if="tab === 'messages'" :orgs="clients.data.value || []" />

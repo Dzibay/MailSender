@@ -27,7 +27,8 @@ from app.token_crypto import decrypt_secret, encrypt_secret
 
 log = logging.getLogger("app.webhooks")
 
-EVENT_TYPES = ("delivered", "bounced", "deferred", "failed", "complained", "unsubscribed", "suppressed")
+EVENT_TYPES = ("delivered", "bounced", "deferred", "failed", "complained", "unsubscribed", "suppressed",
+               "opened", "clicked")
 DEFAULT_EVENTS = ["delivered", "bounced", "failed", "complained", "unsubscribed"]
 RETRY_DELAYS = [60, 300, 1800, 7200, 21600, 86400]   # 1м 5м 30м 2ч 6ч 24ч
 BATCH = 100
@@ -124,7 +125,7 @@ def list_webhooks(org_id: int | None = None) -> list[dict]:
 # ---------- События ----------
 
 def emit(conn, org_id: int, event_type: str, msg: dict | None, *, email: str = "", bounce: dict | None = None,
-         occurred_at: datetime | None = None) -> None:
+         occurred_at: datetime | None = None, extra: dict | None = None) -> None:
     """Положить событие в очередь всех вебхуков клиента, подписанных на этот тип.
     msg — строка messages (public_id, to_email, stream, tags, metadata) или None."""
     hooks = conn.execute("SELECT id FROM webhooks WHERE org_id = %s AND enabled AND %s = ANY (events)",
@@ -140,6 +141,8 @@ def emit(conn, org_id: int, event_type: str, msg: dict | None, *, email: str = "
     }
     if bounce:
         event["bounce"] = bounce
+    if extra:
+        event.update(extra)
     for h in hooks:
         conn.execute("INSERT INTO webhook_outbox (webhook_id, event) VALUES (%s, %s)", (h["id"], Jsonb(event)))
 

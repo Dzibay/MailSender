@@ -84,6 +84,8 @@ const CLASS = {
       <div class="card stat"><b>{{ pct(stats.data.value.rates.complaint, 2) }}</b>жалоб</div>
       <div class="card stat"><b>{{ n(stats.data.value.total.unsubscribed) }}</b>отписок</div>
       <div class="card stat"><b>{{ n(stats.data.value.total.suppressed) }}</b>не отправлено (подавлены)</div>
+      <div v-if="stats.data.value.total.opened" class="card stat"><b>{{ n(stats.data.value.total.opened) }}</b>открыли (если включено отслеживание)</div>
+      <div v-if="stats.data.value.total.clicked" class="card stat"><b>{{ n(stats.data.value.total.clicked) }}</b>перешли по ссылке</div>
     </div>
 
     <div class="card">
