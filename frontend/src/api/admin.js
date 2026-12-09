@@ -28,6 +28,7 @@ export const adminApi = {
   clients: () => request('/api/admin/clients'),
   updateClient: (id, payload) => post(`/api/admin/clients/${id}`, payload),
   clientBilling: (id) => request(`/api/admin/clients/${id}/billing`),
+  clientPassword: (id, password) => post(`/api/admin/clients/${id}/password`, { password }),
   adjustBalance: (id, amount, note) => post(`/api/admin/clients/${id}/balance`, { amount, note }),
   scoreClients: () => post('/api/admin/clients/score'),
   tariffs: () => request('/api/admin/tariffs'),

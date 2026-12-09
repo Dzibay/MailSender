@@ -14,11 +14,38 @@ const notice = ref('')
 onMounted(() => { list.run(); tariffs.run() })
 const reload = () => { list.run(); emit('changed') }
 
+// пароль без похожих символов (l/1, O/0), чтобы его можно было продиктовать
+const genPassword = () => {
+  const abc = 'abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const r = crypto.getRandomValues(new Uint32Array(12))
+  return Array.from(r, (x) => abc[x % abc.length]).join('')
+}
+// что передать клиенту после создания или смены пароля
+const creds = ref(null)
+const copied = ref(false)
+async function copyCreds() {
+  await navigator.clipboard.writeText(`Вход: ${location.origin}/login\nПочта: ${creds.value.email}\nПароль: ${creds.value.password}`)
+  copied.value = true
+}
+
 const newClient = reactive({ email: '', password: '', org_name: '', is_client: true })
 async function createClient() {
-  if (await action.run(() => adminApi.createClient(newClient))) {
+  const sent = { ...newClient, email: newClient.email.trim(), password: newClient.password.trim() }
+  if (await action.run(() => adminApi.createClient(sent))) {
+    creds.value = { email: sent.email.toLowerCase(), password: sent.password }
+    copied.value = false
     Object.assign(newClient, { email: '', password: '', org_name: '', is_client: true })
     reload()
+  }
+}
+const newPassword = ref('')
+async function setPassword() {
+  const pw = newPassword.value.trim()
+  const res = await action.run(() => adminApi.clientPassword(open.value, pw))
+  if (res) {
+    creds.value = { email: res.email, password: pw }
+    copied.value = false
+    newPassword.value = ''
   }
 }
 
@@ -58,6 +85,7 @@ async function score() {
     reload()
   }
 }
+const origin = location.origin
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDigits: 2 })} ₽`
 </script>
@@ -67,10 +95,23 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
     <form class="card row wrap" @submit.prevent="createClient">
       <input v-model="newClient.org_name" placeholder="Название" required minlength="2" />
       <input v-model="newClient.email" type="email" placeholder="Почта владельца" required />
-      <input v-model="newClient.password" type="text" placeholder="Пароль (от 10 символов)" required />
+      <input v-model="newClient.password" type="text" placeholder="Пароль (от 10 символов)" required minlength="10"
+             autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+      <button type="button" class="link small" @click="newClient.password = genPassword()">Придумать</button>
       <label class="row small"><input v-model="newClient.is_client" type="checkbox" /> сторонний клиент</label>
       <button class="btn" :disabled="action.loading.value">Добавить</button>
     </form>
+    <div v-if="creds" class="notice creds">
+      <div>
+        <b>Передайте клиенту данные для входа</b>
+        <div class="small">Вход: <code>{{ `${origin}/login` }}</code> · почта: <code>{{ creds.email }}</code> · пароль: <code>{{ creds.password }}</code></div>
+        <div class="small muted">Пароль показывается один раз — потом его не увидеть, только задать новый.</div>
+      </div>
+      <div class="row">
+        <button class="btn ghost sm" @click="copyCreds">{{ copied ? 'Скопировано' : 'Копировать' }}</button>
+        <button class="link small" @click="creds = null">Скрыть</button>
+      </div>
+    </div>
     <div class="row between">
       <p class="muted small">Сторонний клиент — тариф, отдельный пул IP, автопауза при плохой базе. Свой бренд — только тревоги.</p>
       <button class="btn ghost" :disabled="action.loading.value" @click="score">Пересчитать оценки</button>
@@ -114,6 +155,15 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
               <button class="btn" :disabled="action.loading.value">Сохранить</button>
             </form>
 
+            <form class="card row wrap" @submit.prevent="setPassword">
+              <b>Пароль владельца</b>
+              <input v-model="newPassword" type="text" placeholder="Новый пароль (от 10 символов)" required minlength="10"
+                     autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              <button type="button" class="link small" @click="newPassword = genPassword()">Придумать</button>
+              <button class="btn ghost" :disabled="action.loading.value">Задать пароль</button>
+              <span class="small muted">Клиента разлогинит на всех устройствах.</span>
+            </form>
+
             <div v-if="billing.data.value" class="card">
               <h3>Баланс: {{ rub(billing.data.value.balance) }}
                 <span v-if="billing.data.value.letters_left != null" class="muted small">≈ {{ billing.data.value.letters_left }} писем</span>
@@ -136,3 +186,8 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
     </table>
   </div>
 </template>
+
+<style scoped>
+.creds { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.creds code { user-select: all; }
+</style>

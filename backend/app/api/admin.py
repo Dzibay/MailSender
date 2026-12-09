@@ -24,6 +24,10 @@ class LoginIn(BaseModel):
     password: str = Field(min_length=1, max_length=200)
 
 
+class PasswordIn(BaseModel):
+    password: str = Field(min_length=1, max_length=200)
+
+
 class ClientIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=200)
@@ -121,6 +125,13 @@ def client_update(org_id: int, body: ClientUpdateIn, request: Request) -> dict:
     clients_mod.update_client(org_id, data)
     audit.log_action("client.update", f"org:{org_id}", data, ip=_ip(request))
     return {"ok": True}
+
+
+@protected.post("/clients/{org_id}/password")
+def client_password(org_id: int, body: PasswordIn, request: Request) -> dict:
+    email = accounts.admin_set_owner_password(org_id, body.password)
+    audit.log_action("client.password", f"org:{org_id}", ip=_ip(request))
+    return {"ok": True, "email": email}
 
 
 @protected.get("/clients/{org_id}/billing")

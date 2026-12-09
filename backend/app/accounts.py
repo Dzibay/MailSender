@@ -14,6 +14,7 @@ MIN_PASSWORD = 10
 
 
 def create_user(conn, email: str, password: str, *, verified: bool = False) -> int:
+    password = password.strip()   # пробел по краям — почти всегда случайность (копирование, клавиатура телефона)
     if len(password) < MIN_PASSWORD:
         raise DomainError("weak_password", 422)
     try:
@@ -51,7 +52,9 @@ def login(email: str, password: str) -> dict:
             "SELECT id, email, password_hash, session_mark, blocked_at, two_factor_at FROM users "
             "WHERE lower(email) = lower(%s)", (email.strip(),),
         ).fetchone()
-    if row is None or not verify_password(password, row["password_hash"]):
+    # сначала без пробелов по краям (так пароли теперь сохраняются), потом как есть — для старых паролей
+    if row is None or not (verify_password(password.strip(), row["password_hash"])
+                           or (password != password.strip() and verify_password(password, row["password_hash"]))):
         raise DomainError("bad_credentials", 401)
     if row["blocked_at"] is not None:
         raise DomainError("blocked", 403)
@@ -128,6 +131,7 @@ def require_verified(uid: int) -> None:
 
 def _set_password(conn, uid: int, password: str) -> str:
     """Новый пароль + новая session_mark: все старые сессии и билеты гаснут. Возвращает новую сессию."""
+    password = password.strip()
     if len(password) < MIN_PASSWORD:
         raise DomainError("weak_password", 422)
     mark = secrets.token_hex(8)
@@ -137,7 +141,8 @@ def _set_password(conn, uid: int, password: str) -> str:
 
 
 def change_password(uid: int, old: str, new: str) -> str:
-    if not verify_password(old, _user(uid)["password_hash"]):
+    stored = _user(uid)["password_hash"]
+    if not (verify_password(old.strip(), stored) or verify_password(old, stored)):
         raise DomainError("password", 401)
     with pool.connection() as conn:
         return _set_password(conn, uid, new)
@@ -155,6 +160,18 @@ def request_reset(email: str) -> None:
     except DomainError:
         return
     system_mail.send_code(row["email"], code, "reset")
+
+
+def admin_set_owner_password(org_id: int, password: str) -> str:
+    """Админ задаёт новый пароль владельцу организации. Возвращает его почту. Старые сессии гаснут."""
+    with pool.connection() as conn, conn.transaction():
+        row = conn.execute(
+            """SELECT u.id, u.email FROM org_members m JOIN users u ON u.id = m.user_id
+               WHERE m.org_id = %s AND m.role = 'owner' ORDER BY m.created_at LIMIT 1""", (org_id,)).fetchone()
+        if row is None:
+            raise DomainError("not_found", 404)
+        _set_password(conn, row["id"], password)
+    return row["email"]
 
 
 def reset_password(email: str, code: str, new: str) -> str:
