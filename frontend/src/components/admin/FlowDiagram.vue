@@ -221,7 +221,7 @@ async function ipDrop(pool) {
 
     <div v-if="data" class="board-wrap">
       <div ref="board" class="board" :class="{ dragging: drag.on }">
-        <svg class="wires" :width="geo.w" :height="geo.h">
+        <svg class="wires">
           <path v-for="e in edges" :key="e.id" :d="e.d" :stroke="e.color" :stroke-width="e.width" fill="none"
                 :stroke-dasharray="e.dead ? '6 6' : null" :opacity="e.dead ? .55 : .85" stroke-linecap="round" />
           <path v-if="drag.on && drag.from" :d="curve(drag.from, drag.to)" :stroke="COLORS[drag.stream.key]" stroke-width="3"
@@ -283,7 +283,8 @@ async function ipDrop(pool) {
                 :title="`${e.stream.title} → ${exitTitle(e.link.exit)}: ${e.pct}%. Нажмите, чтобы изменить`"
                 @click="openEdit(e.stream, e.link.exit)">{{ e.pct }}%</button>
 
-        <div v-if="edit.stream" class="pop card" :style="{ left: edit.x + 'px', top: edit.y + 18 + 'px' }">
+        <div v-if="edit.stream" class="pop card" :class="{ up: edit.y > geo.h / 2 }"
+             :style="{ left: Math.min(Math.max(edit.x, 160), geo.w - 160) + 'px', top: (edit.y > geo.h / 2 ? edit.y - 18 : edit.y + 18) + 'px' }">
           <div class="row between"><b class="small">{{ edit.stream.title }} → {{ exitTitle(edit.exit) }}</b>
             <button class="link" aria-label="Закрыть" @click="edit.stream = null"><Icon name="x" :size="16" /></button></div>
           <label>Доля потока, %
@@ -319,7 +320,7 @@ async function ipDrop(pool) {
   background-image: radial-gradient(#d5def0 1px, transparent 1px); background-size: 18px 18px; }
 .board { position: relative; display: grid; grid-template-columns: 240px minmax(140px, 1fr) minmax(320px, 1.6fr); min-width: 760px; padding: 18px 20px 20px; gap: 0; }
 .board.dragging { cursor: grabbing; user-select: none; }
-.wires { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; }
+.wires { position: absolute; left: 0; top: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .col { display: flex; flex-direction: column; gap: 14px; position: relative; z-index: 1; }
 .streams { grid-column: 1; justify-content: center; }
 .exits { grid-column: 3; }
@@ -345,6 +346,7 @@ async function ipDrop(pool) {
   background: var(--surface); border: 2px solid var(--c); border-radius: 99px; padding: 2px 9px; cursor: pointer; box-shadow: var(--shadow); }
 .share:hover { background: var(--accent-soft); }
 .pop { position: absolute; z-index: 5; width: 300px; transform: translateX(-50%); box-shadow: var(--shadow-lg); }
+.pop.up { transform: translate(-50%, -100%); }
 .pop label { margin: 10px 0 0; }
 .pop .grow { min-width: 0; padding: 0; }
 .pop .short { width: 70px; }

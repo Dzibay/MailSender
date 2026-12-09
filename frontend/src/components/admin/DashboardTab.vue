@@ -88,12 +88,14 @@ const shares = (s) => {
           <div v-if="!d.alerts.length" class="empty"><b>Всё спокойно</b>Открытых тревог нет.</div>
           <div v-for="a in d.alerts" :key="a.id" class="alert-row">
             <span class="badge" :class="LEVEL[a.level] || 'info'"><Icon name="alert" :size="13" /></span>
-            <div class="grow">
+            <div class="alert-body">
               <div class="small">{{ a.text }}</div>
-              <div class="muted small">{{ fmt(a.created_at) }}</div>
+              <div class="row alert-actions">
+                <span class="muted small">{{ fmt(a.created_at) }}</span>
+                <button v-if="FIX[a.kind]" class="btn ghost sm" @click="emit('go', FIX[a.kind][0])">Исправить: {{ FIX[a.kind][1] }} →</button>
+                <button class="link small" title="Отметить решённой" @click="resolve(a)">Закрыть</button>
+              </div>
             </div>
-            <button v-if="FIX[a.kind]" class="btn ghost sm" @click="emit('go', FIX[a.kind][0])">{{ FIX[a.kind][1] }} →</button>
-            <button class="link small" title="Отметить решённой" @click="resolve(a)">Закрыть</button>
           </div>
           <div class="row tests">
             <button class="link small" @click="telegramTest">Проверить Telegram</button>
@@ -150,12 +152,13 @@ const shares = (s) => {
 </template>
 
 <style scoped>
-.kpis { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); margin-top: 0; }
+.kpis { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); margin-top: 0; }
 .delta.up { color: var(--ok); }
 .delta.down { color: var(--danger); }
 .stat.alarm { border-color: #f4b7bb; background: var(--danger-soft); }
-.alert-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
-.alert-row .grow { min-width: 0; }
+.alert-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
+.alert-body { flex: 1; min-width: 0; }
+.alert-actions { flex-wrap: wrap; gap: 10px; margin-top: 6px; }
 .tests { margin-top: 12px; gap: 16px; }
 .mini { padding: 10px 0; border-top: 1px solid var(--border); }
 .mini:first-of-type { border-top: 0; }
