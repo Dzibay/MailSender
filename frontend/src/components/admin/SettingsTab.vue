@@ -217,9 +217,9 @@ async function testMail() {
 .unit { color: var(--muted); font-size: 13px; white-space: nowrap; }
 .hint { display: block; color: var(--muted); font-size: 13px; font-weight: 400; }
 .hint.danger { color: var(--danger); }
-.switch { display: flex; align-items: flex-start; gap: 12px; cursor: pointer; margin: 0; font-size: 14px; }
+.switch { display: flex; flex-direction: row; align-items: flex-start; gap: 12px; cursor: pointer; margin: 0; font-size: 14px; }
 .switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.track { flex: 0 0 38px; height: 22px; border-radius: 99px; background: var(--border); position: relative; transition: background .15s; margin-top: 1px; }
+.track { flex: 0 0 38px; height: 22px; border-radius: 99px; background: #c9d2e3; position: relative; transition: background .15s; margin-top: 1px; }
 .track::after { content: ''; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff;
   box-shadow: 0 1px 2px rgba(0, 0, 0, .2); transition: transform .15s; }
 .switch input:checked + .track { background: var(--accent); }

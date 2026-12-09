@@ -2,6 +2,8 @@
   "version": "0.0.1",
   "configurations": [
     { "name": "frontend", "runtimeExecutable": "cmd",
-      "runtimeArgs": ["/c", "cd frontend && npm run dev -- --port 5190 --strictPort"], "port": 5190 }
+      "runtimeArgs": ["/c", "cd frontend && npm run dev -- --port 5190 --strictPort"], "port": 5190 },
+    { "name": "frontend-prod", "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set API_PROXY=https://pochtar.org&& cd frontend && npm run dev -- --port 5190 --strictPort"], "port": 5190 }
   ]
 }
