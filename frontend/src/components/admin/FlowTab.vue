@@ -38,6 +38,11 @@ watch(() => d.value?.installs?.map((i) => i.status).join(), (now, old) => {
   if (old && now !== old) diagram.value?.reload()
 })
 
+// одна команда для сервера: папка ключей + наш ключ
+const keyCmd = computed(() => d.value?.public_key
+  ? `mkdir -p /root/.ssh && chmod 700 /root/.ssh && echo '${d.value.public_key}' >> /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys`
+  : '')
+
 function copy(text) {
   navigator.clipboard?.writeText(text)
   notice.value = 'Скопировано.'
@@ -158,13 +163,11 @@ async function addExt() {
         <button class="link" aria-label="Закрыть" @click="addOpen = false"><Icon name="x" /></button></div>
       <ol class="how">
         <li>Купите VPS (Ubuntu 22.04/24.04 или Debian 12) с открытым 25-м портом.</li>
-        <li>Добавьте наш ключ в <code>/root/.ssh/authorized_keys</code> на сервере:
+        <li>Выполните на сервере под root:
           <div class="key-row">
-            <code class="key">{{ d.public_key }}</code>
-            <button type="button" class="btn ghost sm" @click="copy(d.public_key)"><Icon name="copy" :size="15" /> Копировать</button>
+            <code class="key">{{ keyCmd }}</code>
+            <button type="button" class="btn ghost sm" @click="copy(keyCmd)"><Icon name="copy" :size="15" /> Копировать</button>
           </div>
-          <div class="muted small">Одной командой на сервере:
-            <code>echo '{{ d.public_key }}' >> /root/.ssh/authorized_keys</code></div>
         </li>
         <li>Впишите IP ниже — установку сделаем сами, потом подскажем DNS-записи.</li>
       </ol>
