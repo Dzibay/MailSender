@@ -2,13 +2,14 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, sending, stats, suppressions, webhooks
+from app import accounts, audit, credentials, domains, sending, stats, suppressions, system_mail, webhooks
 from app.alerts import raise_alert
-from app.auth import login as admin_login, require_admin
+from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
 from app.errors import DomainError
 from app.jobs import queue_stats
 from app.notify import send_to_admins
+from app.settings_store import get_setting, set_settings
 
 router = APIRouter()
 protected = APIRouter(dependencies=[Depends(require_admin)])
@@ -33,9 +34,21 @@ class OrgStatusIn(BaseModel):
     reason: str = Field(default="", max_length=500)
 
 
+class Login2faIn(BaseModel):
+    ticket: str = Field(min_length=10, max_length=300)
+    code: str = Field(min_length=4, max_length=20)
+
+
 @router.post("/login")
 def login(body: LoginIn, request: Request) -> dict:
-    return {"token": admin_login(body.password, _ip(request))}
+    return admin_login(body.password, _ip(request))
+
+
+@router.post("/login/2fa")
+def login_2fa(body: Login2faIn, request: Request) -> dict:
+    token = admin_login_2fa(body.ticket, body.code, _ip(request))
+    audit.log_action("admin.login_2fa", ip=_ip(request))
+    return {"token": token}
 
 
 @protected.get("/overview")
@@ -377,6 +390,45 @@ def webhook_test(webhook_id: int) -> dict:
 def webhook_secret(webhook_id: int, request: Request) -> dict:
     audit.log_action("webhook.reveal_secret", f"webhook:{webhook_id}", ip=_ip(request))
     return {"secret": webhooks.reveal_secret(webhook_id, None)}
+
+
+# ---------- Настройки платформы (app_settings) ----------
+# Только известные ключи; секреты (появятся на этапе 7) отдаются замаскированными
+SETTINGS = {
+    "registration_open": "Открытая регистрация (1 — да, 0 — нет)",
+    "system_org_id": "Организация, от имени которой уходят служебные письма (коды, приглашения)",
+    "system_from_email": "Адрес служебных писем, например no-reply@pochtar.org (домен подтверждён у этой организации)",
+    "admin_email": "Почта для кода входа в админку (пусто — вход только по паролю)",
+}
+
+
+class TestMailIn(BaseModel):
+    to: EmailStr
+
+
+class SettingsIn(BaseModel):
+    values: dict[str, str]
+
+
+@protected.get("/settings")
+def settings_get() -> dict:
+    return {"items": [{"key": k, "label": label, "value": get_setting(k)} for k, label in SETTINGS.items()],
+            "mail_ready": system_mail.configured()}
+
+
+@protected.post("/settings")
+def settings_save(body: SettingsIn, request: Request) -> dict:
+    values = {k: v.strip()[:500] for k, v in body.values.items() if k in SETTINGS}
+    set_settings(values)
+    audit.log_action("settings.save", "app_settings", values, ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/settings/test-mail")
+def settings_test_mail(body: TestMailIn, request: Request) -> dict:
+    ok = system_mail.send(body.to, "Проверка служебной почты", ["Служебные письма платформы уходят. Всё работает."])
+    audit.log_action("settings.test_mail", body.to, {"ok": ok}, ip=_ip(request))
+    return {"ok": ok}
 
 
 router.include_router(protected)

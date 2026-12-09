@@ -3,9 +3,15 @@ import { onMounted, reactive, ref } from 'vue'
 import { adminApi } from '../../api/admin'
 import { useAsync } from '../../composables/useAsync'
 
-const props = defineProps({ orgs: { type: Array, default: () => [] } })
+// scoped — кабинет клиента: одна организация, api = orgApi(id), без выбора клиента и админских кнопок
+const props = defineProps({
+  orgs: { type: Array, default: () => [] },
+  api: { type: Object, default: () => adminApi },
+  scoped: Boolean,
+  readonly: Boolean,
+})
 
-const list = useAsync(() => adminApi.access())
+const list = useAsync(() => props.api.access())
 const action = useAsync((fn) => fn())
 const form = reactive({ org_id: '', kind: 'smtp', name: '', stream: 'transactional', domains: '' })
 const secret = ref(null) // показываем один раз сразу после создания
@@ -17,7 +23,7 @@ async function create() {
     org_id: Number(form.org_id), kind: form.kind, name: form.name, stream: form.stream,
     allowed_domains: form.domains.split(/[\s,]+/).filter(Boolean),
   }
-  const res = await action.run(() => adminApi.createAccess(payload))
+  const res = await action.run(() => props.api.createAccess(payload))
   if (res) {
     secret.value = { kind: form.kind, ...res }
     form.name = ''
@@ -26,11 +32,11 @@ async function create() {
   }
 }
 async function toggleSmtp(c) {
-  if (await action.run(() => adminApi.setSmtpDisabled(c.id, !c.disabled_at))) list.run()
+  if (await action.run(() => props.api.setSmtpDisabled(c.id, !c.disabled_at))) list.run()
 }
 async function revoke(k) {
   if (!confirm(`Отозвать ключ ${k.prefix}? Отправка с ним сразу перестанет работать.`)) return
-  if (await action.run(() => adminApi.revokeApiKey(k.id))) list.run()
+  if (await action.run(() => props.api.revokeApiKey(k.id))) list.run()
 }
 const copy = (text) => navigator.clipboard?.writeText(text)
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
@@ -39,7 +45,7 @@ const domainsText = (arr) => (arr?.length ? arr.join(', ') : 'все домен�
 
 <template>
   <form class="card row wrap" @submit.prevent="create">
-    <select v-model="form.org_id" required>
+    <select v-if="!props.scoped" v-model="form.org_id" required>
       <option value="" disabled>Клиент</option>
       <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
     </select>
@@ -72,9 +78,9 @@ const domainsText = (arr) => (arr?.length ? arr.join(', ') : 'все домен�
     <h2>SMTP-учётки</h2>
     <p v-if="!list.data.value.smtp.length" class="muted">Нет учёток.</p>
     <table v-else>
-      <tr><th>Клиент</th><th>Название</th><th>Логин</th><th>Поток</th><th>Домены</th><th>Последний вход</th><th></th></tr>
+      <tr><th v-if="!props.scoped">Клиент</th><th>Название</th><th>Логин</th><th>Поток</th><th>Домены</th><th>Последний вход</th><th></th></tr>
       <tr v-for="c in list.data.value.smtp" :key="c.id" :class="{ off: c.disabled_at }">
-        <td>{{ c.org_name }}</td><td>{{ c.name }}</td><td><code>{{ c.username }}</code></td><td>{{ c.stream }}</td>
+        <td v-if="!props.scoped">{{ c.org_name }}</td><td>{{ c.name }}</td><td><code>{{ c.username }}</code></td><td>{{ c.stream }}</td>
         <td class="small">{{ domainsText(c.allowed_domains) }}</td>
         <td class="small">{{ fmt(c.last_used_at) }}<div class="muted">{{ c.last_ip }}</div></td>
         <td><button class="link" @click="toggleSmtp(c)">{{ c.disabled_at ? 'Включить' : 'Выключить' }}</button></td>
@@ -84,9 +90,9 @@ const domainsText = (arr) => (arr?.length ? arr.join(', ') : 'все домен�
     <h2>API-ключи</h2>
     <p v-if="!list.data.value.api.length" class="muted">Нет ключей.</p>
     <table v-else>
-      <tr><th>Клиент</th><th>Название</th><th>Ключ</th><th>Поток</th><th>Права</th><th>Домены</th><th>Использован</th><th></th></tr>
+      <tr><th v-if="!props.scoped">Клиент</th><th>Название</th><th>Ключ</th><th>Поток</th><th>Права</th><th>Домены</th><th>Использован</th><th></th></tr>
       <tr v-for="k in list.data.value.api" :key="k.id" :class="{ off: k.revoked_at }">
-        <td>{{ k.org_name }}</td><td>{{ k.name }}</td><td><code>pch_{{ k.prefix }}_…</code></td><td>{{ k.stream }}</td>
+        <td v-if="!props.scoped">{{ k.org_name }}</td><td>{{ k.name }}</td><td><code>pch_{{ k.prefix }}_…</code></td><td>{{ k.stream }}</td>
         <td class="small">{{ k.scopes?.join(', ') }}</td>
         <td class="small">{{ domainsText(k.allowed_domains) }}</td>
         <td class="small">{{ fmt(k.last_used_at) }}<div class="muted">{{ k.last_ip }}</div></td>

@@ -118,3 +118,8 @@ tr.off td { opacity: .5; }
 table { width: 100%; border-collapse: collapse; background: var(--surface); border-radius: var(--radius); }
 th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border); font-size: 14px; }
 th { color: var(--muted); font-weight: 500; }
+
+/* шаги настройки DNS и коды восстановления */
+ol.steps { padding-left: 1.2rem; margin: 0.5rem 0; }
+ol.steps li { margin: 0.25rem 0; }
+code.recovery { display: inline-block; margin: 0.2rem 0.6rem 0.2rem 0; font-size: 1rem; }

@@ -3,12 +3,18 @@ import { onMounted, reactive, ref } from 'vue'
 import { adminApi, downloadSuppressions } from '../../api/admin'
 import { useAsync } from '../../composables/useAsync'
 
-const props = defineProps({ orgs: { type: Array, default: () => [] } })
+// scoped — кабинет клиента: одна организация, api = orgApi(id), без выбора клиента и админских кнопок
+const props = defineProps({
+  orgs: { type: Array, default: () => [] },
+  api: { type: Object, default: () => adminApi },
+  scoped: Boolean,
+  readonly: Boolean,
+})
 
 const filters = reactive({ org_id: '', q: '', reason: '' })
 const rows = ref([])
 const hasMore = ref(false)
-const list = useAsync((params) => adminApi.suppressions(params))
+const list = useAsync((params) => props.api.suppressions(params))
 const action = useAsync((fn) => fn())
 const notice = ref('')
 
@@ -25,10 +31,10 @@ const form = reactive({ org_id: '', email: '', scope: 'all', bulk: '' })
 async function add() {
   notice.value = ''
   if (form.bulk.trim()) {
-    const res = await action.run(() => adminApi.importSuppressions({ org_id: form.org_id, content: form.bulk, scope: form.scope }))
+    const res = await action.run(() => props.api.importSuppressions({ org_id: form.org_id, content: form.bulk, scope: form.scope }))
     if (res) notice.value = `Добавлено ${res.added}, пропущено ${res.skipped} (уже были или некорректные).`
   } else {
-    const res = await action.run(() => adminApi.addSuppression({ org_id: form.org_id, email: form.email, scope: form.scope }))
+    const res = await action.run(() => props.api.addSuppression({ org_id: form.org_id, email: form.email, scope: form.scope }))
     if (res) notice.value = res.created ? `${res.email} добавлен.` : `${res.email} уже был в списке.`
   }
   if (!action.error.value) {
@@ -42,10 +48,10 @@ async function onFile(e) {
 }
 async function remove(r) {
   if (!confirm(`Убрать ${r.email} из списка? Письма на этот адрес снова будут уходить.`)) return
-  if (await action.run(() => adminApi.deleteSuppression(r.id))) rows.value = rows.value.filter((x) => x.id !== r.id)
+  if (await action.run(() => props.api.deleteSuppression(r.id))) rows.value = rows.value.filter((x) => x.id !== r.id)
 }
 async function exportCsv() {
-  await action.run(() => downloadSuppressions(filters.org_id))
+  await action.run(() => (props.api.exportSuppressions ? props.api.exportSuppressions() : downloadSuppressions(filters.org_id)))
 }
 
 const REASON = {
@@ -62,9 +68,9 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     (служебные письма вроде чеков и паролей продолжают уходить).
   </p>
 
-  <form class="card" @submit.prevent="add">
+  <form v-if="!props.readonly" class="card" @submit.prevent="add">
     <div class="row wrap">
-      <select v-model="form.org_id" required>
+      <select v-if="!props.scoped" v-model="form.org_id" required>
         <option value="" disabled>Клиент</option>
         <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
       </select>
@@ -85,7 +91,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
   <p v-if="notice" class="muted">{{ notice }}</p>
 
   <form class="card row wrap" @submit.prevent="search()">
-    <select v-model="filters.org_id">
+    <select v-if="!props.scoped" v-model="filters.org_id">
       <option value="">Все клиенты</option>
       <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
     </select>
@@ -95,19 +101,19 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     </select>
     <input v-model="filters.q" placeholder="Часть адреса" class="grow" />
     <button class="btn" :disabled="list.loading.value">Найти</button>
-    <button v-if="filters.org_id" type="button" class="btn ghost" @click="exportCsv">Скачать CSV</button>
+    <button v-if="filters.org_id || props.scoped" type="button" class="btn ghost" @click="exportCsv">Скачать CSV</button>
   </form>
   <p v-if="list.error.value" class="error">{{ list.error.value }}</p>
 
   <table v-if="rows.length">
-    <tr><th>Когда</th><th>Клиент</th><th>Адрес</th><th>Что не шлём</th><th>Причина</th><th></th></tr>
+    <tr><th>Когда</th><th v-if="!props.scoped">Клиент</th><th>Адрес</th><th>Что не шлём</th><th>Причина</th><th></th></tr>
     <tr v-for="r in rows" :key="r.id">
       <td class="small">{{ fmt(r.created_at) }}</td>
-      <td>{{ r.org_name }}</td>
+      <td v-if="!props.scoped">{{ r.org_name }}</td>
       <td>{{ r.email }}</td>
       <td class="small">{{ SCOPE[r.scope] }}</td>
       <td class="small">{{ REASON[r.reason] || r.reason }}<div v-if="r.details" class="muted">{{ r.details }}</div></td>
-      <td><button class="link" @click="remove(r)">Убрать</button></td>
+      <td><button v-if="!props.readonly" class="link" @click="remove(r)">Убрать</button></td>
     </tr>
   </table>
   <p v-else-if="list.data.value" class="muted">Список пуст.</p>

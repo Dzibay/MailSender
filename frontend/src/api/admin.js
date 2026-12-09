@@ -8,6 +8,10 @@ const qs = (params) => {
 
 export const adminApi = {
   login: (password) => post('/api/admin/login', { password }),
+  login2fa: (ticket, code) => post('/api/admin/login/2fa', { ticket, code }),
+  settings: () => request('/api/admin/settings'),
+  saveSettings: (values) => post('/api/admin/settings', { values }),
+  settingsTestMail: (to) => post('/api/admin/settings/test-mail', { to }),
   overview: () => request('/api/admin/overview'),
   clients: () => request('/api/admin/clients'),
   createClient: (payload) => post('/api/admin/clients', payload),

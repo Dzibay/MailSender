@@ -115,9 +115,10 @@ def list_domains(org_id: int | None = None) -> list[dict]:
         ).fetchall()
 
 
-def delete_domain(domain_id: int) -> None:
+def delete_domain(domain_id: int, org_id: int | None = None) -> None:
     with pool.connection() as conn:
-        if conn.execute("DELETE FROM sending_domains WHERE id = %s", (domain_id,)).rowcount == 0:
+        if conn.execute("DELETE FROM sending_domains WHERE id = %s AND (%s::bigint IS NULL OR org_id = %s)",
+                        (domain_id, org_id, org_id)).rowcount == 0:
             raise DomainError("not_found", 404)
 
 

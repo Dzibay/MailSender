@@ -15,13 +15,37 @@ const { isAdmin, setAdminSession, clearAdminSession } = useAdminSession()
 const password = ref('')
 const tab = ref('overview')
 
-const loginReq = useAsync(() => adminApi.login(password.value))
+// вход: пароль, затем (если задана почта админа) код из письма
+const ticket = ref('')
+const loginCode = ref('')
+const loginReq = useAsync(() =>
+  ticket.value ? adminApi.login2fa(ticket.value, loginCode.value) : adminApi.login(password.value))
 async function login() {
   const res = await loginReq.run()
   if (res?.token) {
     setAdminSession(res.token)
     password.value = ''
+    ticket.value = ''
+    loginCode.value = ''
+  } else if (res?.two_factor) {
+    ticket.value = res.ticket
   }
+}
+
+// настройки платформы
+const settings = useAsync(() => adminApi.settings())
+const settingsForm = reactive({})
+watch(() => settings.data.value, (d) => d && d.items.forEach((i) => { settingsForm[i.key] = i.value }))
+async function saveSettings() {
+  if (await action.run(() => adminApi.saveSettings({ ...settingsForm }))) {
+    notice.value = 'Настройки сохранены.'
+    settings.run()
+  }
+}
+const testTo = ref('')
+async function testMail() {
+  const res = await action.run(() => adminApi.settingsTestMail(testTo.value))
+  if (res) notice.value = res.ok ? 'Письмо отправлено.' : 'Не ушло: проверьте организацию, адрес отправителя и почтовый узел.'
 }
 
 const overview = useAsync(() => adminApi.overview())
@@ -48,14 +72,14 @@ async function telegramTest() {
 // вкладки-компоненты грузят свои данные сами; им нужен только список клиентов
 const loaders = {
   overview, clients, audit, domains: clients, access: clients, messages: clients, stats: clients,
-  suppressions: clients, webhooks: clients,
+  suppressions: clients, webhooks: clients, settings,
 }
 watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immediate: true })
 
 const TABS = {
   overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', domains: 'Домены', access: 'Доступы',
   messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
-  audit: 'Журнал действий',
+  audit: 'Журнал действий', settings: 'Настройки',
 }
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 </script>
@@ -63,9 +87,14 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 <template>
   <form v-if="!isAdmin" class="card narrow" @submit.prevent="login">
     <h1>Админка</h1>
-    <label>Пароль<input v-model="password" type="password" autocomplete="current-password" required /></label>
+    <label v-if="!ticket">Пароль<input v-model="password" type="password" autocomplete="current-password" required /></label>
+    <template v-else>
+      <p class="muted">Код отправлен на почту администратора.</p>
+      <label>Код<input v-model="loginCode" inputmode="numeric" autocomplete="one-time-code" required minlength="4" maxlength="20" /></label>
+    </template>
     <p v-if="loginReq.error.value" class="error">{{ loginReq.error.value }}</p>
     <button class="btn" :disabled="loginReq.loading.value">Войти</button>
+    <button v-if="ticket" type="button" class="link" @click="ticket = ''">Ввести пароль заново</button>
   </form>
 
   <section v-else>
@@ -131,6 +160,23 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <StatsTab v-if="tab === 'stats'" :orgs="clients.data.value || []" />
     <SuppressionsTab v-if="tab === 'suppressions'" :orgs="clients.data.value || []" />
     <WebhooksTab v-if="tab === 'webhooks'" :orgs="clients.data.value || []" />
+
+    <template v-if="tab === 'settings' && settings.data.value">
+      <p :class="settings.data.value.mail_ready ? 'muted' : 'notice'">
+        Служебная почта (коды, приглашения, сброс пароля):
+        {{ settings.data.value.mail_ready ? 'настроена' : 'не настроена — укажите организацию и адрес, домен должен быть подтверждён' }}.
+      </p>
+      <form class="card" @submit.prevent="saveSettings">
+        <label v-for="i in settings.data.value.items" :key="i.key">{{ i.label }}
+          <input v-model="settingsForm[i.key]" :placeholder="i.key" />
+        </label>
+        <button class="btn" :disabled="action.loading.value">Сохранить</button>
+      </form>
+      <form class="card row wrap" @submit.prevent="testMail">
+        <input v-model="testTo" type="email" placeholder="Куда прислать проверку" required />
+        <button class="btn ghost" :disabled="action.loading.value">Проверить служебную почту</button>
+      </form>
+    </template>
 
     <table v-if="tab === 'audit' && audit.data.value">
       <tr><th>Когда</th><th>Действие</th><th>Объект</th><th>IP</th></tr>

@@ -40,6 +40,28 @@ def verify_session(token: str) -> int | None:
     return uid if hmac.compare_digest(parts[2], _sign(uid, exp, row["session_mark"])) else None
 
 
+def make_ticket(uid: int, mark: str, purpose: str = "2fa", ttl: int = 900) -> str:
+    """Короткий билет между шагами входа (пароль принят → ждём код). Не является сессией."""
+    exp = int(time.time()) + ttl
+    sig = hmac.new(_secret(), f"{purpose}.{uid}.{exp}.{mark}".encode(), hashlib.sha256).hexdigest()
+    return f"{purpose}.{uid}.{exp}.{sig}"
+
+
+def verify_ticket(ticket: str, purpose: str = "2fa") -> int | None:
+    parts = ticket.strip().split(".")
+    if len(parts) != 4 or parts[0] != purpose or not parts[1].isdigit() or not parts[2].isdigit():
+        return None
+    uid, exp = int(parts[1]), int(parts[2])
+    if exp <= time.time():
+        return None
+    with pool.connection() as conn:
+        row = conn.execute("SELECT session_mark, blocked_at FROM users WHERE id = %s", (uid,)).fetchone()
+    if row is None or row["blocked_at"] is not None:
+        return None
+    good = hmac.new(_secret(), f"{purpose}.{uid}.{exp}.{row['session_mark']}".encode(), hashlib.sha256).hexdigest()
+    return uid if hmac.compare_digest(parts[3], good) else None
+
+
 def require_web_user(authorization: str = Header(default="")) -> int:
     scheme, _, token = authorization.partition(" ")
     uid = verify_session(token) if scheme.lower() == "bearer" else None

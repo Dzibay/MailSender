@@ -341,3 +341,39 @@ CREATE INDEX IF NOT EXISTS idx_stats_hourly_org ON stats_hourly (org_id, hour);
 
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created_at);
 CREATE INDEX IF NOT EXISTS idx_message_events_type ON message_events (type, occurred_at);
+
+-- ---------- Этап 3: кабинет клиента ----------
+-- 2FA — код на почту (решение 9 в docs/plan.md). totp_* остаются под TOTP в будущем
+ALTER TABLE users ADD COLUMN IF NOT EXISTS two_factor_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS recovery_codes TEXT[] NOT NULL DEFAULT '{}';   -- sha256 одноразовых кодов
+
+-- Одноразовые коды на почту: подтверждение, вход, сброс пароля, включение 2FA, вход в админку (user_id NULL)
+CREATE TABLE IF NOT EXISTS auth_codes (
+    id         BIGSERIAL PRIMARY KEY,
+    user_id    BIGINT REFERENCES users (id) ON DELETE CASCADE,
+    purpose    TEXT NOT NULL,                  -- verify | login | reset | enable_2fa | admin_login
+    code_hash  TEXT NOT NULL,
+    attempts   INT NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at    TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_codes_user ON auth_codes (user_id, purpose, created_at DESC);
+
+-- Приглашения в организацию: ссылка на почту, принимает вошедший пользователь с той же почтой
+CREATE TABLE IF NOT EXISTS org_invites (
+    id          BIGSERIAL PRIMARY KEY,
+    org_id      BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    email       TEXT NOT NULL,
+    role        TEXT NOT NULL DEFAULT 'developer',
+    token_hash  TEXT NOT NULL UNIQUE,
+    invited_by  BIGINT REFERENCES users (id) ON DELETE SET NULL,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    accepted_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_org_invites_org ON org_invites (org_id) WHERE accepted_at IS NULL;
+
+-- Системные письма (коды, приглашения) уходят через нашу же организацию и её подтверждённый домен
+INSERT INTO app_settings (key, value) VALUES ('system_org_id', ''), ('system_from_email', ''), ('admin_email', '')
+ON CONFLICT (key) DO NOTHING;

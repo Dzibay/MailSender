@@ -3,10 +3,16 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { adminApi } from '../../api/admin'
 import { useAsync } from '../../composables/useAsync'
 
-const props = defineProps({ orgs: { type: Array, default: () => [] } })
+// scoped — кабинет клиента: одна организация, api = orgApi(id), без выбора клиента и админских кнопок
+const props = defineProps({
+  orgs: { type: Array, default: () => [] },
+  api: { type: Object, default: () => adminApi },
+  scoped: Boolean,
+  readonly: Boolean,
+})
 
 const filters = reactive({ org_id: '', days: 14, stream: '' })
-const stats = useAsync(() => adminApi.stats(filters))
+const stats = useAsync(() => props.api.stats(filters))
 onMounted(() => stats.run())
 
 // Столбцы: доставлено (серия 1) + отказы (серия 2) стопкой, отложенные не входят — это не итог
@@ -49,7 +55,7 @@ const CLASS = {
 
 <template>
   <form class="card row wrap" @submit.prevent="stats.run()">
-    <select v-model="filters.org_id">
+    <select v-if="!props.scoped" v-model="filters.org_id">
       <option value="">Все клиенты</option>
       <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
     </select>

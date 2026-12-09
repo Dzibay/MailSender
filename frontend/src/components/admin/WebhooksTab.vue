@@ -3,7 +3,13 @@ import { onMounted, reactive, ref } from 'vue'
 import { adminApi } from '../../api/admin'
 import { useAsync } from '../../composables/useAsync'
 
-const props = defineProps({ orgs: { type: Array, default: () => [] } })
+// scoped — кабинет клиента: одна организация, api = orgApi(id), без выбора клиента и админских кнопок
+const props = defineProps({
+  orgs: { type: Array, default: () => [] },
+  api: { type: Object, default: () => adminApi },
+  scoped: Boolean,
+  readonly: Boolean,
+})
 
 const EVENTS = {
   delivered: 'доставлено', bounced: 'отказ', deferred: 'отложено', failed: 'не отправлено',
@@ -11,7 +17,7 @@ const EVENTS = {
 }
 const DEFAULT = ['delivered', 'bounced', 'failed', 'complained', 'unsubscribed']
 
-const list = useAsync(() => adminApi.webhooks())
+const list = useAsync(() => props.api.webhooks())
 const action = useAsync((fn) => fn())
 const notice = ref('')
 const secret = ref(null)
@@ -19,7 +25,7 @@ onMounted(() => list.run())
 
 const form = reactive({ org_id: '', url: '', events: [...DEFAULT] })
 async function create() {
-  const res = await action.run(() => adminApi.createWebhook(form))
+  const res = await action.run(() => props.api.createWebhook(form))
   if (res) {
     secret.value = { id: res.id, value: res.secret }
     Object.assign(form, { url: '', events: [...DEFAULT] })
@@ -27,19 +33,19 @@ async function create() {
   }
 }
 async function toggle(w) {
-  if (await action.run(() => adminApi.updateWebhook(w.id, { enabled: !w.enabled }))) list.run()
+  if (await action.run(() => props.api.updateWebhook(w.id, { enabled: !w.enabled }))) list.run()
 }
 async function test(w) {
-  const res = await action.run(() => adminApi.testWebhook(w.id))
+  const res = await action.run(() => props.api.testWebhook(w.id))
   if (res) notice.value = res.ok ? `Тест дошёл: ${res.response}` : `Тест не дошёл: ${res.response}`
 }
 async function showSecret(w) {
-  const res = await action.run(() => adminApi.webhookSecret(w.id))
+  const res = await action.run(() => props.api.webhookSecret(w.id))
   if (res) secret.value = { id: w.id, value: res.secret }
 }
 async function remove(w) {
   if (!confirm(`Удалить вебхук ${w.url}? Недоставленные события пропадут.`)) return
-  if (await action.run(() => adminApi.deleteWebhook(w.id))) list.run()
+  if (await action.run(() => props.api.deleteWebhook(w.id))) list.run()
 }
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 </script>
@@ -53,7 +59,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 
   <form class="card" @submit.prevent="create">
     <div class="row wrap">
-      <select v-model="form.org_id" required>
+      <select v-if="!props.scoped" v-model="form.org_id" required>
         <option value="" disabled>Клиент</option>
         <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
       </select>
@@ -75,9 +81,9 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
   </div>
 
   <table v-if="list.data.value?.length">
-    <tr><th>Клиент</th><th>Адрес</th><th>События</th><th>Состояние</th><th></th></tr>
+    <tr><th v-if="!props.scoped">Клиент</th><th>Адрес</th><th>События</th><th>Состояние</th><th></th></tr>
     <tr v-for="w in list.data.value" :key="w.id">
-      <td>{{ w.org_name }}</td>
+      <td v-if="!props.scoped">{{ w.org_name }}</td>
       <td class="small"><code class="wrap">{{ w.url }}</code></td>
       <td class="small">{{ w.events.map((e) => EVENTS[e] || e).join(', ') }}</td>
       <td class="small">

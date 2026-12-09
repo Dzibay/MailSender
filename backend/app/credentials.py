@@ -63,10 +63,10 @@ def list_smtp(org_id: int | None = None) -> list[dict]:
         ).fetchall()
 
 
-def set_smtp_disabled(cred_id: int, disabled: bool) -> None:
+def set_smtp_disabled(cred_id: int, disabled: bool, org_id: int | None = None) -> None:
     with pool.connection() as conn:
-        cur = conn.execute("UPDATE smtp_credentials SET disabled_at = CASE WHEN %s THEN NOW() END WHERE id = %s",
-                           (disabled, cred_id))
+        cur = conn.execute("UPDATE smtp_credentials SET disabled_at = CASE WHEN %s THEN NOW() END "
+                           "WHERE id = %s AND (%s::bigint IS NULL OR org_id = %s)", (disabled, cred_id, org_id, org_id))
     if cur.rowcount == 0:
         raise DomainError("not_found", 404)
 
@@ -120,9 +120,10 @@ def list_api_keys(org_id: int | None = None) -> list[dict]:
         ).fetchall()
 
 
-def revoke_api_key(key_id: int) -> None:
+def revoke_api_key(key_id: int, org_id: int | None = None) -> None:
     with pool.connection() as conn:
-        cur = conn.execute("UPDATE api_keys SET revoked_at = NOW() WHERE id = %s AND revoked_at IS NULL", (key_id,))
+        cur = conn.execute("UPDATE api_keys SET revoked_at = NOW() WHERE id = %s AND revoked_at IS NULL "
+                           "AND (%s::bigint IS NULL OR org_id = %s)", (key_id, org_id, org_id))
     if cur.rowcount == 0:
         raise DomainError("not_found", 404)
 

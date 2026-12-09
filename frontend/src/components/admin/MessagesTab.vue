@@ -3,13 +3,19 @@ import { onMounted, reactive, ref } from 'vue'
 import { adminApi } from '../../api/admin'
 import { useAsync } from '../../composables/useAsync'
 
-const props = defineProps({ orgs: { type: Array, default: () => [] } })
+// scoped — кабинет клиента: одна организация, api = orgApi(id), без выбора клиента и админских кнопок
+const props = defineProps({
+  orgs: { type: Array, default: () => [] },
+  api: { type: Object, default: () => adminApi },
+  scoped: Boolean,
+  readonly: Boolean,
+})
 
 const filters = reactive({ org_id: '', q: '', status: '' })
 const rows = ref([])
 const hasMore = ref(false)
-const list = useAsync((params) => adminApi.messages(params))
-const detail = useAsync((id) => adminApi.message(id))
+const list = useAsync((params) => props.api.messages(params))
+const detail = useAsync((id) => props.api.message(id))
 
 async function search(more = false) {
   const before = more && rows.value.length ? rows.value[rows.value.length - 1].id : ''
@@ -30,7 +36,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 
 <template>
   <form class="card row wrap" @submit.prevent="search()">
-    <select v-model="filters.org_id">
+    <select v-if="!props.scoped" v-model="filters.org_id">
       <option value="">Все клиенты</option>
       <option v-for="o in props.orgs" :key="o.id" :value="o.id">{{ o.name }}</option>
     </select>
@@ -68,10 +74,10 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
   </div>
 
   <table v-if="rows.length">
-    <tr><th>Когда</th><th>Клиент</th><th>Кому</th><th>Тема</th><th>Поток</th><th>Статус</th></tr>
+    <tr><th>Когда</th><th v-if="!props.scoped">Клиент</th><th>Кому</th><th>Тема</th><th>Поток</th><th>Статус</th></tr>
     <tr v-for="m in rows" :key="m.id" class="clickable" @click="detail.run(m.public_id)">
       <td class="small">{{ fmt(m.created_at) }}</td>
-      <td>{{ m.org_name }}</td>
+      <td v-if="!props.scoped">{{ m.org_name }}</td>
       <td>{{ m.to_email }}</td>
       <td>{{ m.subject }}</td>
       <td class="small">{{ m.stream }} · {{ m.source }}</td>
