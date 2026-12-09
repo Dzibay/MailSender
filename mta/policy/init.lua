@@ -72,7 +72,7 @@ end
 
 -- Ошибки не кэшируются: memoize сохраняет только успешный результат
 local smtp_auth = kumo.memoize(function(username, password)
-  return backend_call('POST', '/mta/auth', { username = username, password = password })
+  return backend_call('POST', '/mta/auth', { username = username, password = password, node = NODE })
 end, { name = 'pochtar_smtp_auth', ttl = '1 minute', capacity = 10000 })
 
 local dkim_info = kumo.memoize(function(domain)
@@ -149,7 +149,7 @@ log_hooks:new {
   batch_size = 100,
   log_parameters = {
     headers = { 'X-Pochtar-Id', 'From', 'Subject' },
-    meta = { 'pch_id', 'pch_org', 'pch_stream', 'pch_cred', 'pch_source', 'pch_tags', 'pch_metadata' },
+    meta = { 'pch_id', 'pch_org', 'pch_stream', 'pch_cred', 'pch_source', 'pch_tags', 'pch_metadata', 'pch_relay' },
   },
   queue_config = { retry_interval = '30 seconds', max_retry_interval = '10 minutes', max_age = '3 days' },
   constructor = function(domain, tenant, campaign)
@@ -181,6 +181,47 @@ log_hooks:new {
     return connection
   end,
 }
+
+-- ---------- Письма клиентов с личным сервером ----------
+-- Такое письмо, принятое по SMTP на общем узле, не отправляется отсюда: очередь pch-relay передаёт его
+-- в backend, а тот — на личный сервер клиента. Backend недоступен — письмо ждёт в очереди и уходит позже.
+
+local RELAY_QUEUE = 'pch-relay'
+
+kumo.on('pch_relay_connection', function(domain, tenant, campaign)
+  local connection = {}
+  local client = kumo.http.build_client { timeout = '60 seconds' }
+
+  function connection:send(msg)
+    local rcpt = msg:recipient()
+    local response = client
+      :post(BACKEND .. '/mta/relay')
+      :bearer_auth(SECRET)
+      :header('Content-Type', 'application/json')
+      :body(kumo.serde.json_encode {
+        id = msg:get_meta 'pch_id',
+        org = tonumber(msg:get_meta 'pch_org'),
+        stream = msg:get_meta 'pch_stream' or 'transactional',
+        cred = msg:get_meta 'pch_cred',
+        pch_tags = msg:get_meta 'pch_tags',
+        pch_metadata = msg:get_meta 'pch_metadata',
+        recipient = rcpt.user .. '@' .. rcpt.domain,
+        content = msg:get_data(),
+      })
+      :send()
+    local disposition = string.format('%d %s', response:status_code(), response:status_reason())
+    if response:status_is_success() then
+      return disposition
+    end
+    kumo.reject(400, disposition)   -- 4xx = повторить позже
+  end
+
+  function connection:close()
+    client:close()
+  end
+
+  return connection
+end)
 
 -- HTTP inject: доступ только у backend
 kumo.on('http_server_validate_auth_basic', function(user, password)
@@ -397,6 +438,14 @@ kumo.on('smtp_server_message_received', function(msg, conn_meta)
   msg:prepend_header('X-Pochtar-Id', public_id)
   msg:set_meta('pch_id', public_id)
   msg:set_meta('pch_source', 'smtp')
+
+  -- у клиента личный сервер (и это не он) — письмо уходит к нему, см. pch_relay_connection
+  local okC, cfg = pcall(node_config)
+  if okC and (cfg.own_relay or {})[tostring(org_id)] then
+    msg:set_meta('pch_relay', '1')
+    msg:set_meta('queue', RELAY_QUEUE)
+    return
+  end
   prepare(msg, org_id, msg:get_meta 'pch_stream')
 end)
 
@@ -424,6 +473,14 @@ local function externals()
 end
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
+  if domain == RELAY_QUEUE then
+    return kumo.make_queue_config {
+      protocol = { custom_lua = { constructor = 'pch_relay_connection' } },
+      max_age = '3 days',
+      retry_interval = '1 minute',
+      max_retry_interval = '20 minutes',
+    }
+  end
   local pool_name = tenant or 'transactional'
   local ok, cfg = pcall(node_config)
   if not ok then

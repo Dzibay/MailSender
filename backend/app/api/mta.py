@@ -22,11 +22,29 @@ class AuthIn(BaseModel):
     username: str = Field(max_length=200)
     password: str = Field(max_length=200)
     ip: str = Field(default="", max_length=64)
+    node: str = Field(default="", max_length=100)
 
 
 @router.post("/auth")
 def auth(body: AuthIn) -> dict:
-    return mta.smtp_auth(body.username, body.password, body.ip)
+    return mta.smtp_auth(body.username, body.password, body.ip, body.node)
+
+
+class RelayIn(BaseModel):
+    id: str = Field(pattern=r"^msg_[0-9a-zA-Z_-]{1,80}$")
+    org: int
+    stream: str = Field(default="transactional", pattern="^[a-z_]{1,20}$")
+    cred: str | None = Field(default=None, max_length=20)
+    pch_tags: str | None = Field(default=None, max_length=2000)
+    pch_metadata: str | None = Field(default=None, max_length=20_000)
+    recipient: str = Field(min_length=3, max_length=320)
+    content: str = Field(max_length=30_000_000)
+
+
+@router.post("/relay")
+def relay(body: RelayIn) -> dict:
+    """Общий узел передаёт письмо клиента с личным сервером (принятое по SMTP) — см. relay в init.lua."""
+    return mta.relay(body.model_dump())
 
 
 class AdmitIn(BaseModel):

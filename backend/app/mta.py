@@ -29,10 +29,16 @@ EVENT_TYPES = {
 FINAL = ("delivered", "bounced", "failed")
 
 
-def smtp_auth(username: str, password: str, ip: str) -> dict:
+def smtp_auth(username: str, password: str, ip: str, node: str = "") -> dict:
     cred = credentials.verify_smtp(username, password, ip)
     if cred is None:
         return {"ok": False}
+    if node:
+        # личный сервер клиента принимает по SMTP только его письма
+        with pool.connection() as conn:
+            owner = conn.execute("SELECT org_id FROM mta_nodes WHERE name = %s", (node,)).fetchone()
+        if owner and owner["org_id"] is not None and owner["org_id"] != cred["org_id"]:
+            return {"ok": False}
     allowed = domains.verified_domains(cred["org_id"])
     if cred["allowed_domains"]:
         allowed = [d for d in allowed if d in cred["allowed_domains"]]
@@ -77,9 +83,68 @@ def node_config(node: str, version: str = "") -> dict:
     """Пулы, IP, внешние выходы, правила маршрутизации и потолки прогрева узла.
     KumoMTA перечитывает это раз в минуту (kumo.memoize) — изменения из админки применяются без перезапуска."""
     with pool.connection() as conn:
-        conn.execute("UPDATE mta_nodes SET last_seen_at = NOW(), version = COALESCE(NULLIF(%s, ''), version) "
-                     "WHERE name = %s", (version[:100], node))
-        return routing.build_node_config(conn, node)
+        me = conn.execute("UPDATE mta_nodes SET last_seen_at = NOW(), version = COALESCE(NULLIF(%s, ''), version) "
+                          "WHERE name = %s RETURNING org_id", (version[:100], node)).fetchone()
+        cfg = routing.build_node_config(conn, node)
+        # клиенты с личными серверами: их письма по SMTP этот узел не отправляет сам, а передаёт в backend (relay)
+        mine = me["org_id"] if me else None
+        cfg["own_relay"] = {str(o): 1 for o in routing.own_servers(conn) if o != mine}
+        return cfg
+
+
+def _tags_meta(meta: dict) -> tuple[list[str], dict]:
+    tags = [t.strip()[:64] for t in str(meta.get("pch_tags") or "").split(",") if t.strip()][:10]
+    try:
+        metadata = json.loads(meta.get("pch_metadata") or "{}")
+    except ValueError:
+        metadata = {}
+    return tags, metadata if isinstance(metadata, dict) else {}
+
+
+def relay(data: dict) -> dict:
+    """Письмо клиента с личным сервером пришло по SMTP на общий узел. Узел его не отправляет, а передаёт сюда:
+    заводим письмо в журнал и отдаём личному серверу, как письмо из API (повторы — задачей inject_message).
+    Деньги и лимит уже учтены при приёме (admit)."""
+    from email.parser import BytesHeaderParser  # noqa: PLC0415
+    from email.policy import default as email_policy  # noqa: PLC0415
+    from email.utils import parseaddr  # noqa: PLC0415
+
+    import zlib  # noqa: PLC0415
+
+    from app import sending  # noqa: PLC0415
+    from app.jobs import enqueue  # noqa: PLC0415
+
+    public_id, org_id = data["id"], int(data["org"])
+    stream = data.get("stream") or "transactional"
+    body = data["content"].encode("utf-8", "replace")
+    head, sep, rest = body.partition(b"\r\n\r\n")
+    head = re.sub(rb"(?im)^X-KumoRef:[^\r\n]*\r\n(?:[ \t][^\r\n]*\r\n)*", b"", head + b"\r\n")[:-2]
+    body = head + sep + rest   # метку отказов общего узла убираем — личный сервер поставит свою
+    raw = f"X-Pochtar-Org: {org_id}\r\nX-Pochtar-Stream: {stream}\r\n".encode() + body
+    hdr = BytesHeaderParser(policy=email_policy).parsebytes(body)
+    from_email = parseaddr(str(hdr.get("From") or ""))[1]
+    to_email = data["recipient"]
+    tags, metadata = _tags_meta(data)
+    cred = str(data.get("cred") or "")
+    with pool.connection() as conn, conn.transaction():
+        row = conn.execute(
+            """INSERT INTO messages (public_id, org_id, stream, source, smtp_credential_id, from_email, from_domain,
+                      to_email, to_domain, subject, tags, metadata, size_bytes)
+               VALUES (%s, %s, %s, 'smtp', %s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (public_id) DO NOTHING RETURNING id""",
+            (public_id, org_id, stream, int(cred) if cred.isdigit() else None, from_email,
+             from_email.rsplit("@", 1)[-1].lower(), to_email, to_email.rsplit("@", 1)[-1].lower(),
+             str(hdr.get("Subject") or "")[:500], tags, Jsonb(metadata), len(raw))).fetchone()
+        if row:
+            stats.bump(conn, org_id, stream, "accepted")
+        else:   # запись Reception с общего узла успела завести письмо раньше
+            row = conn.execute("SELECT id FROM messages WHERE public_id = %s", (public_id,)).fetchone()
+        conn.execute("INSERT INTO message_bodies (message_id, raw) VALUES (%s, %s) ON CONFLICT (message_id) DO NOTHING",
+                     (row["id"], zlib.compress(raw)))
+    if not sending.inject(row["id"]):
+        enqueue("inject_message", {"message_id": row["id"]}, org_id=org_id, priority=1,
+                dedupe_key=f"inject:{row['id']}")
+    return {"ok": True}
 
 
 def _ts(record: dict) -> datetime:
@@ -123,13 +188,7 @@ def _create_smtp_message(conn, record: dict, public_id: str) -> dict | None:
     from_raw = _header(record, "From")
     from_email = from_raw.rsplit("<", 1)[-1].rstrip(">").strip() if from_raw else ""
     recipient = record.get("recipient") or ""
-    try:
-        tags = [t.strip()[:64] for t in str(meta.get("pch_tags") or "").split(",") if t.strip()][:10]
-        metadata = json.loads(meta.get("pch_metadata") or "{}")
-        if not isinstance(metadata, dict):
-            metadata = {}
-    except ValueError:
-        metadata = {}
+    tags, metadata = _tags_meta(meta)
     cred = meta.get("pch_cred")
     stream = meta.get("pch_stream") or "transactional"
     msg = conn.execute(
@@ -211,6 +270,9 @@ def ingest_events(records: list[dict]) -> dict:
                 skipped += 1
                 continue
             event_type, new_status = EVENT_TYPES[kind]
+            if (record.get("meta") or {}).get("pch_relay") and kind in ("Delivery", "TransientFailure"):
+                skipped += 1   # это передача письма личному серверу, а не доставка получателю
+                continue
             public_id = _header(record, "X-Pochtar-Id") or (record.get("meta") or {}).get("pch_id") or ""
             mta_id = record.get("id") or ""
             msg = None
