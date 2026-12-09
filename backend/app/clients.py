@@ -166,7 +166,9 @@ def list_clients(limit: int = 500) -> list[dict]:
     with pool.connection() as conn:
         return conn.execute(
             """SELECT o.id, o.name, o.status, o.paused_reason, o.daily_limit, o.created_at, o.is_client, o.tariff_id,
-                      t.name AS tariff_name, o.balance, o.note, o.score, o.score_details, o.score_at,
+                      t.name AS tariff_name, o.balance, o.note, o.score, o.score_details, o.score_at, o.own_fallback,
+                      (SELECT COALESCE(array_agg(n.id ORDER BY n.id), '{}') FROM mta_nodes n
+                       WHERE n.org_id = o.id) AS own_nodes,
                       (SELECT u.email FROM org_members m JOIN users u ON u.id = m.user_id
                        WHERE m.org_id = o.id AND m.role = 'owner' ORDER BY m.created_at LIMIT 1) AS owner_email,
                       (SELECT COUNT(*)::int FROM messages x WHERE x.org_id = o.id
@@ -191,6 +193,10 @@ def update_client(org_id: int, data: dict) -> dict:
         fields.append("daily_limit = %s"); params.append(max(int(data["daily_limit"]), 0))  # noqa: E702
     if "is_client" in data:
         fields.append("is_client = %s"); params.append(bool(data["is_client"]))  # noqa: E702
+    if "own_fallback" in data:
+        if data["own_fallback"] not in ("wait", "shared"):
+            raise DomainError("invalid", 422)
+        fields.append("own_fallback = %s"); params.append(data["own_fallback"])  # noqa: E702
     if "note" in data:
         fields.append("note = %s"); params.append(str(data["note"] or "")[:1000])  # noqa: E702
     with pool.connection() as conn, conn.transaction():

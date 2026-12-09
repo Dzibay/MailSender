@@ -380,6 +380,15 @@ def set_ip_pool(ip_id: int, pool_name: str) -> None:
             raise DomainError("not_found", 404)
 
 
+def set_node_owner(node_id: int, org_id: int | None) -> None:
+    """Личный сервер: все IP узла — только для писем этого клиента. None — сервер снова общий."""
+    with pool.connection() as conn:
+        if org_id and conn.execute("SELECT 1 FROM organizations WHERE id = %s", (org_id,)).fetchone() is None:
+            raise DomainError("not_found", 404)
+        if conn.execute("UPDATE mta_nodes SET org_id = %s WHERE id = %s", (org_id, node_id)).rowcount == 0:
+            raise DomainError("not_found", 404)
+
+
 # ---------- Данные страницы ----------
 
 def _warm_day(d) -> int | None:
@@ -389,7 +398,9 @@ def _warm_day(d) -> int | None:
 def servers_page() -> dict:
     with pool.connection() as conn:
         nodes = conn.execute(
-            "SELECT id, name, api_url, enabled, version, last_seen_at FROM mta_nodes ORDER BY id").fetchall()
+            """SELECT n.id, n.name, n.api_url, n.enabled, n.version, n.last_seen_at, n.org_id, o.name AS org_name
+               FROM mta_nodes n LEFT JOIN organizations o ON o.id = n.org_id ORDER BY n.id""").fetchall()
+        orgs = conn.execute("SELECT id, name FROM organizations ORDER BY name").fetchall()
         ips = conn.execute(
             """SELECT a.id, a.ip, a.ptr_name, a.status, a.weight, a.warmup_started_at, a.ptr_ok, a.node_id,
                       p.name AS pool FROM ip_addresses a LEFT JOIN ip_pools p ON p.id = a.pool_id
@@ -402,7 +413,7 @@ def servers_page() -> dict:
     for inst in installs:
         inst["dns"] = dns_hints(inst, ips)
     return {"public_key": public_key(), "nodes": nodes, "ips": ips, "installs": installs, "steps": STEPS,
-            "root_domain": root_domain(), "pools": list(routing.STREAM_POOLS)}
+            "root_domain": root_domain(), "pools": list(routing.STREAM_POOLS), "orgs": orgs}
 
 
 def flow() -> dict:
@@ -416,9 +427,13 @@ def flow() -> dict:
             "SELECT COUNT(*)::int AS n FROM routing_rules WHERE enabled AND (provider <> '*' OR org_id IS NOT NULL)"
         ).fetchone()["n"]
         ips = conn.execute(
-            """SELECT a.id, a.ip, a.status, a.weight, a.warmup_started_at, a.ptr_ok, n.name AS node, p.name AS pool
+            """SELECT a.id, a.ip, a.status, a.weight, a.warmup_started_at, a.ptr_ok, n.name AS node,
+                      CASE WHEN n.org_id IS NOT NULL THEN 'own-' || n.org_id ELSE p.name END AS pool
                FROM ip_addresses a LEFT JOIN mta_nodes n ON n.id = a.node_id LEFT JOIN ip_pools p ON p.id = a.pool_id
                WHERE a.status <> 'retired' ORDER BY a.id""").fetchall()
+        owners = conn.execute(
+            """SELECT o.id, o.name, o.own_fallback, array_agg(n.name ORDER BY n.id) AS nodes
+               FROM mta_nodes n JOIN organizations o ON o.id = n.org_id GROUP BY o.id ORDER BY o.id""").fetchall()
         ext = conn.execute(
             """SELECT id, name, title, host, port, enabled, daily_limit, last_check_ok FROM external_routes
                ORDER BY priority, id""").fetchall()
@@ -444,7 +459,9 @@ def flow() -> dict:
                         "links": links, "per_hour": per_stream.get(key, 0)})
 
     exits = []
-    for name in routing.STREAM_POOLS:
+    pools = [(name, POOL_TITLES.get(name, name), None) for name in routing.STREAM_POOLS]
+    pools += [(routing.own_exit(o["id"]), f"Личный: {o['name']}", o) for o in owners]
+    for name, title, owner in pools:
         members = [a for a in ips if a["pool"] == name]
         for a in members:
             a["exit"] = routing.ip_exit(a["ip"])
@@ -452,9 +469,13 @@ def flow() -> dict:
             a["hour"] = hour.get(a["exit"], 0)
             a["blocks"] = blocked.get(a["exit"], [])
         live = [a for a in members if a["status"] in ("warmup", "active")]
-        exits.append({"exit": name, "kind": "pool", "title": POOL_TITLES.get(name, name), "ips": members,
-                      "status": "active" if live else "empty", "hour": sum(a["hour"] for a in members),
-                      "blocks": blocked.get(name, [])})
+        item = {"exit": name, "kind": "own" if owner else "pool", "title": title, "ips": members,
+                "status": "active" if live else "empty", "hour": sum(a["hour"] for a in members),
+                "blocks": blocked.get(name, [])}
+        if owner:
+            item.update(org_id=owner["id"], org_name=owner["name"], fallback=owner["own_fallback"],
+                        nodes=owner["nodes"])
+        exits.append(item)
     for e in ext:
         name = "ext-" + e["name"]
         exits.append({"exit": name, "kind": "ext", "id": e["id"], "title": e["title"] or e["name"],

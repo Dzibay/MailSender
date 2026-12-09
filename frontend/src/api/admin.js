@@ -25,6 +25,7 @@ export const adminApi = {
   saveFlow: (stream, links) => post(`/api/admin/flow/${stream}`, { links }),
   setFailover: (exit) => post('/api/admin/flow/failover', { exit }),
   setIpPool: (id, pool) => post(`/api/admin/infra/ips/${id}/pool`, { pool }),
+  setNodeOwner: (id, orgId) => post(`/api/admin/nodes/${id}/owner`, { org_id: orgId }),
   clients: () => request('/api/admin/clients'),
   updateClient: (id, payload) => post(`/api/admin/clients/${id}`, payload),
   clientBilling: (id) => request(`/api/admin/clients/${id}/billing`),

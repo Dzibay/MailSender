@@ -72,11 +72,14 @@ def _sent_today_ext(conn) -> dict[str, int]:
 
 
 def build_node_config(conn, node: str) -> dict:
+    # IP личного сервера клиента — весь его выход own-<org>, в общие пулы не входят
     ips = conn.execute(
-        """SELECT a.id, a.ip, a.ptr_name, a.weight, a.status, p.name AS pool
+        """SELECT a.id, a.ip, a.ptr_name, a.weight, a.status,
+                  CASE WHEN n.org_id IS NOT NULL THEN 'own-' || n.org_id ELSE p.name END AS pool
            FROM ip_addresses a JOIN mta_nodes n ON n.id = a.node_id
            LEFT JOIN ip_pools p ON p.id = a.pool_id
-           WHERE n.name = %s AND a.status <> 'retired' AND p.name IS NOT NULL ORDER BY a.id""",
+           WHERE n.name = %s AND a.status <> 'retired' AND (p.name IS NOT NULL OR n.org_id IS NOT NULL)
+           ORDER BY a.id""",
         (node,)).fetchall()
     sources, pools, limits = {}, {}, {}
     live = [r for r in ips if r["status"] in ("warmup", "active")]
@@ -135,12 +138,20 @@ def build_node_config(conn, node: str) -> dict:
     from app import smart  # noqa: PLC0415 — smart импортирует routing
     from app.settings_store import get_setting  # noqa: PLC0415
 
+    at = sum(1 for r in routes if r["org"])
+    extra = []
+    # личный сервер: после собственных правил клиента — все его письма через свои IP
+    own_orgs = set()
+    for o in own_servers(conn):
+        if usable(own_exit(o)):
+            own_orgs.add(o)
+            extra.append({"stream": "*", "provider": "*", "org": o, "exits": [{"name": own_exit(o), "weight": 1}]})
     # сторонние клиенты — в отдельный пул «clients» (после их собственных правил), чтобы не портили IP своих брендов
     if get_setting("clients_pool_enabled", "1") == "1" and usable("clients"):
-        at = sum(1 for r in routes if r["org"])
-        extra = [{"stream": "*", "provider": "*", "org": o["id"], "exits": [{"name": "clients", "weight": 1}]}
-                 for o in conn.execute("SELECT id FROM organizations WHERE is_client ORDER BY id").fetchall()]
-        routes[at:at] = extra
+        extra += [{"stream": "*", "provider": "*", "org": o["id"], "exits": [{"name": "clients", "weight": 1}]}
+                  for o in conn.execute("SELECT id FROM organizations WHERE is_client ORDER BY id").fetchall()
+                  if o["id"] not in own_orgs]
+    routes[at:at] = extra
 
     # блоки и тормоза умной отправки: выход × провайдер
     blocks, throttles = smart.node_blocks(conn)
@@ -161,6 +172,18 @@ def build_node_config(conn, node: str) -> dict:
             "failover": failover if failover and usable(failover) else "", "failover_attempts": attempts}
 
 
+def own_exit(org_id: int) -> str:
+    return f"own-{org_id}"
+
+
+def own_servers(conn) -> dict[int, list[str]]:
+    """Клиенты с личными серверами: org_id → имена их узлов."""
+    out: dict[int, list[str]] = {}
+    for r in conn.execute("SELECT org_id, name FROM mta_nodes WHERE org_id IS NOT NULL ORDER BY id").fetchall():
+        out.setdefault(r["org_id"], []).append(r["name"])
+    return out
+
+
 def _rules(conn, only_enabled: bool = False) -> list[dict]:
     """Самые точные правила первыми: клиент → провайдер → поток."""
     return conn.execute(
@@ -176,6 +199,7 @@ def known_exits(conn) -> set[str]:
     names = set(STREAM_POOLS)
     names |= {ip_exit(r["ip"]) for r in conn.execute("SELECT ip FROM ip_addresses").fetchall()}
     names |= {"ext-" + r["name"] for r in conn.execute("SELECT name FROM external_routes").fetchall()}
+    names |= {own_exit(o) for o in own_servers(conn)}
     return names
 
 
@@ -220,9 +244,13 @@ def exits_overview() -> dict:
     case = provider_case_sql("m.to_domain")
     with pool.connection() as conn:
         ips = conn.execute(
-            """SELECT a.id, a.ip, a.ptr_name, a.status, a.weight, a.ptr_ok, n.name AS node, p.name AS pool
+            """SELECT a.id, a.ip, a.ptr_name, a.status, a.weight, a.ptr_ok, n.name AS node,
+                      CASE WHEN n.org_id IS NOT NULL THEN 'own-' || n.org_id ELSE p.name END AS pool
                FROM ip_addresses a LEFT JOIN mta_nodes n ON n.id = a.node_id LEFT JOIN ip_pools p ON p.id = a.pool_id
                WHERE a.status <> 'retired' ORDER BY a.id""").fetchall()
+        owners = conn.execute(
+            """SELECT DISTINCT o.id, o.name FROM mta_nodes n JOIN organizations o ON o.id = n.org_id
+               ORDER BY o.id""").fetchall()
         ext = conn.execute(
             """SELECT id, name, title, host, daily_limit, priority, enabled, last_check_at, last_check_ok,
                       last_check_text FROM external_routes ORDER BY priority, id""").fetchall()
@@ -263,6 +291,11 @@ def exits_overview() -> dict:
         members = [ip_exit(a["ip"]) for a in ips if a["pool"] == name and a["status"] in ("warmup", "active")]
         exits.append({"exit": name, "kind": "pool", "title": f"пул {name}", "status": "active" if members else "empty",
                       "members": members})
+    for o in owners:
+        name = own_exit(o["id"])
+        members = [ip_exit(a["ip"]) for a in ips if a["pool"] == name and a["status"] in ("warmup", "active")]
+        exits.append({"exit": name, "kind": "pool", "title": f"личный: {o['name']}",
+                      "status": "active" if members else "empty", "members": members})
     for a in ips:
         name = ip_exit(a["ip"])
         own = {r["provider"]: r["max_per_hour"] for r in limits if r["ip_id"] == a["id"]}

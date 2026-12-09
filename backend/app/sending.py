@@ -232,13 +232,25 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
 
 # ---------- Передача в KumoMTA ----------
 
-def _mta_nodes() -> list[dict]:
+def _mta_nodes(org_id: int | None = None) -> list[dict]:
+    """Узлы для передачи письма. У клиента есть личный сервер — только он, а общие узлы — запасом, если клиент
+    это разрешил (own_fallback = shared). Личные серверы других клиентов не трогаем."""
     with pool.connection() as conn:
         nodes = conn.execute(
-            "SELECT name, api_url FROM mta_nodes WHERE enabled ORDER BY last_seen_at DESC NULLS LAST, id").fetchall()
-    if not nodes and settings.mta_api_url:
-        nodes = [{"name": "default", "api_url": settings.mta_api_url}]
-    return nodes
+            """SELECT name, api_url, org_id, enabled FROM mta_nodes
+               ORDER BY last_seen_at DESC NULLS LAST, id""").fetchall()
+        has_own = bool(org_id) and any(n["org_id"] == org_id for n in nodes)
+        fallback = "shared"
+        if has_own:
+            row = conn.execute("SELECT own_fallback FROM organizations WHERE id = %s", (org_id,)).fetchone()
+            fallback = row["own_fallback"] if row else "wait"
+    shared = [n for n in nodes if n["enabled"] and n["org_id"] is None]
+    if has_own:
+        own = [n for n in nodes if n["enabled"] and n["org_id"] == org_id]
+        return own + (shared if fallback == "shared" else [])   # пусто — письмо ждёт, повтор позже
+    if not shared and settings.mta_api_url:
+        shared = [{"name": "default", "api_url": settings.mta_api_url}]
+    return shared
 
 
 def _post_inject(api_url: str, envelope_sender: str, recipient: str, raw: bytes) -> dict:
@@ -272,7 +284,7 @@ def inject(message_id: int) -> bool:
     if row["send_at"] is not None:
         raw = _fresh_date(raw)   # отложенное письмо: дата — момент отправки, а не приёма
     sender = f"bounce@{row['bounce_host'] or row['from_domain']}"
-    for node in _mta_nodes():
+    for node in _mta_nodes(row["org_id"]):
         try:
             res = _post_inject(node["api_url"], sender, row["to_email"], raw)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:

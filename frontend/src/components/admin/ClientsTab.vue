@@ -58,7 +58,7 @@ function edit(c) {
   open.value = c.id
   Object.assign(form, {
     name: c.name, status: c.status, paused_reason: c.paused_reason || '', daily_limit: c.daily_limit,
-    is_client: c.is_client, tariff_id: c.tariff_id ?? '', note: c.note || '',
+    is_client: c.is_client, tariff_id: c.tariff_id ?? '', note: c.note || '', own_fallback: c.own_fallback || 'wait',
   })
   billing.run(c.id)
 }
@@ -124,7 +124,7 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
       <template v-for="c in list.data.value" :key="c.id">
         <tr>
           <td>{{ c.id }}</td>
-          <td>{{ c.name }} <span v-if="!c.is_client" class="badge">свой</span></td>
+          <td>{{ c.name }} <span v-if="!c.is_client" class="badge">свой</span><span v-if="c.own_nodes?.length" class="badge info">личный сервер</span></td>
           <td>{{ c.owner_email }}</td>
           <td>{{ STATUS[c.status] || c.status }}<div v-if="c.paused_reason" class="small muted">{{ c.paused_reason }}</div></td>
           <td :title="JSON.stringify(c.score_details || {})">{{ c.score ?? '—' }}</td>
@@ -151,6 +151,16 @@ const rub = (v) => `${Number(v || 0).toLocaleString('ru-RU', { maximumFractionDi
                 </label>
                 <label class="row small"><input v-model="form.is_client" type="checkbox" /> сторонний клиент</label>
               </div>
+              <div v-if="c.own_nodes?.length" class="row wrap own">
+                <span class="badge info">личный сервер</span>
+                <label>Если личный сервер недоступен
+                  <select v-model="form.own_fallback">
+                    <option value="wait">письма ждут его</option>
+                    <option value="shared">отправлять по общей схеме</option>
+                  </select>
+                </label>
+              </div>
+              <p v-else class="small muted">Личного сервера нет. Закрепить сервер за клиентом — в «Серверы и потоки», у сервера поле «Чей сервер».</p>
               <label>Заметка<textarea v-model="form.note" rows="2" maxlength="1000" /></label>
               <button class="btn" :disabled="action.loading.value">Сохранить</button>
             </form>

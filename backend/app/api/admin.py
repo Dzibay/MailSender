@@ -43,6 +43,7 @@ class ClientUpdateIn(BaseModel):
     is_client: bool | None = None
     tariff_id: int | None = None
     note: str | None = Field(default=None, max_length=1000)
+    own_fallback: str | None = None   # личный сервер недоступен: wait | shared
     set_tariff: bool = False   # tariff_id=None означает «снять тариф» только при set_tariff
 
 
@@ -1080,6 +1081,17 @@ def flow_save(stream: str, body: FlowIn, request: Request) -> dict:
     res = servers.save_stream_links(stream, [x.model_dump() for x in body.links])
     audit.log_action("flow.save", stream, {"links": [x.model_dump() for x in body.links]}, ip=_ip(request))
     return {"ok": True, "rule": res}
+
+
+class OwnerIn(BaseModel):
+    org_id: int | None = None
+
+
+@protected.post("/nodes/{node_id}/owner")
+def node_owner(node_id: int, body: OwnerIn, request: Request) -> dict:
+    servers.set_node_owner(node_id, body.org_id)
+    audit.log_action("node.owner", f"node:{node_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
 
 
 @protected.post("/infra/ips/{ip_id}/pool")

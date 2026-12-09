@@ -153,6 +153,10 @@ async function save(stream, links, text) {
   return false
 }
 function connect(stream, exit) {
+  if (exitsByName.value[exit]?.kind === 'own') {
+    notice.value = 'Личный сервер работает только на своего клиента — общий поток туда не направить.'
+    return
+  }
   if (stream.links.some((l) => l.exit === exit)) { openEdit(stream, exit); return }
   const pct = Math.round(100 / (stream.links.length + 1))
   const links = withShare(stream.implicit ? stream.links : stream.links, exit, pct)
@@ -212,7 +216,7 @@ async function ipDrop(pool) {
       <label class="inline small">Запасной выход
         <select :value="data.failover" @change="setFailover($event.target.value)">
           <option value="">нет</option>
-          <option v-for="e in data.exits" :key="e.exit" :value="e.exit">{{ e.title }}</option>
+          <option v-for="e in data.exits.filter((x) => x.kind !== 'own')" :key="e.exit" :value="e.exit">{{ e.title }}</option>
         </select>
       </label>
     </div>
@@ -244,7 +248,7 @@ async function ipDrop(pool) {
         <div class="col exits">
           <div class="col-title">Выходы</div>
           <div v-for="e in visibleExits" :key="e.exit" class="node exit" :data-target="e.exit"
-               :class="{ over: drag.over === e.exit || dropOver === e.exit, empty: !live(e), ext: e.kind === 'ext' }"
+               :class="{ over: drag.over === e.exit || dropOver === e.exit, empty: !live(e), ext: e.kind === 'ext', own: e.kind === 'own' }"
                @dragover.prevent="e.kind === 'pool' && (dropOver = e.exit)" @dragleave="dropOver = ''"
                @drop.prevent="e.kind === 'pool' && ipDrop(e.exit)">
             <div class="row between">
@@ -255,17 +259,21 @@ async function ipDrop(pool) {
                 <span class="muted small">{{ e.hour }}/ч</span>
               </span>
             </div>
-            <template v-if="e.kind === 'pool'">
+            <div v-if="e.kind === 'own'" class="small muted">
+              только письма клиента · сервер {{ e.nodes.join(', ') }} ·
+              {{ e.fallback === 'shared' ? 'если недоступен — по общей схеме' : 'если недоступен — письма ждут' }}
+            </div>
+            <template v-if="e.kind === 'pool' || e.kind === 'own'">
               <div v-if="e.ips.length" class="chips">
-                <span v-for="a in e.ips" :key="a.id" class="chip" :class="ipClass(a)" draggable="true"
-                      :title="`${a.ip} · ${a.node || 'без узла'} · ${STATUS[a.status] || a.status}${a.warm_day ? ', день ' + a.warm_day : ''}${a.ptr_ok === false ? ' · PTR не настроен' : ''}. Перетащите в другой пул.`"
+                <span v-for="a in e.ips" :key="a.id" class="chip" :class="ipClass(a)" :draggable="e.kind === 'pool'"
+                      :title="`${a.ip} · ${a.node || 'без узла'} · ${STATUS[a.status] || a.status}${a.warm_day ? ', день ' + a.warm_day : ''}${a.ptr_ok === false ? ' · PTR не настроен' : ''}${e.kind === 'pool' ? '. Перетащите в другой пул.' : ''}`"
                       @dragstart="ipDragStart(a, $event)" @dragend="dropOver = ''">
                   <span class="dot" :class="ipClass(a)"></span>{{ a.ip }}
                   <small v-if="a.status === 'warmup'">д{{ a.warm_day }}</small>
                   <small v-else-if="a.status === 'paused'">пауза</small>
                 </span>
               </div>
-              <div v-else class="small muted">IP нет — перетащите сюда IP или добавьте сервер.</div>
+              <div v-else class="small muted">{{ e.kind === 'own' ? 'У сервера нет рабочих IP — письма клиента ждут.' : 'IP нет — перетащите сюда IP или добавьте сервер.' }}</div>
             </template>
             <div v-else class="small muted">
               {{ e.host }} · {{ e.status === 'active' ? 'включён' : 'выключен' }}
@@ -333,6 +341,7 @@ async function ipDrop(pool) {
 .port:hover { transform: scale(1.25); }
 .exit { border-left: 4px solid var(--accent); transition: border-color .12s, box-shadow .12s; }
 .exit.ext { border-left-color: #7c8db5; }
+.exit.own { border-left-color: #8b5cf6; }
 .exit.empty { border-left-color: var(--border-strong); background: #fbfcff; }
 .exit.over { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
 .exit b { display: inline-flex; align-items: center; gap: 6px; }

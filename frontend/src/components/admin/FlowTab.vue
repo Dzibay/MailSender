@@ -90,6 +90,21 @@ async function warmup(n) {
   }
 }
 
+// ---------- личный сервер клиента ----------
+async function setOwner(n, value) {
+  const orgId = value ? Number(value) : null
+  const name = orgId ? d.value.orgs.find((o) => o.id === orgId)?.name : ''
+  const text = orgId
+    ? `Сделать ${n.name} личным сервером «${name}»? Его IP перестанут работать на общие пулы — через них пойдут только письма этого клиента.`
+    : `Сделать ${n.name} снова общим? Его IP вернутся в свои пулы.`
+  if (!confirm(text)) { page.run(); return }
+  if (await action.run(() => adminApi.setNodeOwner(n.id, orgId))) {
+    notice.value = orgId ? `${n.name} — личный сервер «${name}».` : `${n.name} снова общий.`
+    page.run()
+    diagram.value?.reload()
+  }
+}
+
 // ---------- внешний SMTP ----------
 const extOpen = ref(false)
 const extBox = ref(null)
@@ -223,8 +238,15 @@ async function addExt() {
             <b>{{ installOf(n)?.title || n.name }}</b>
             <span class="muted small"> · {{ n.name }} · {{ alive(n) ? 'на связи' : 'нет связи с ' + fmt(n.last_seen_at) }}</span>
             <span v-if="!n.enabled" class="badge">выключен</span>
+            <span v-if="n.org_id" class="badge info">личный: {{ n.org_name }}</span>
           </div>
           <div class="row">
+            <label class="inline small">Чей сервер
+              <select :value="n.org_id || ''" :disabled="action.loading.value" @change="setOwner(n, $event.target.value)">
+                <option value="">общий</option>
+                <option v-for="o in d.orgs" :key="o.id" :value="o.id">личный: {{ o.name }}</option>
+              </select>
+            </label>
             <button v-if="!n.enabled || nodeIps(n).some((a) => a.status === 'paused')" class="btn sm" :disabled="action.loading.value"
                     @click="warmup(n)"><Icon name="flame" :size="15" /> На прогрев</button>
             <button v-if="installOf(n)" class="btn ghost sm" @click="checkDns(installOf(n))">Проверить DNS</button>
@@ -233,7 +255,7 @@ async function addExt() {
         <div class="chips">
           <span v-for="a in nodeIps(n)" :key="a.id" class="ipchip">
             <code>{{ a.ip }}</code> {{ IP_STATUS[a.status] || a.status }}<template v-if="a.warm_day">, день {{ a.warm_day }}</template>
-            · {{ POOLS[a.pool] || a.pool }}<span v-if="a.ptr_ok === false" class="danger"> · PTR не настроен</span>
+            · {{ n.org_id ? 'личный' : POOLS[a.pool] || a.pool }}<span v-if="a.ptr_ok === false" class="danger"> · PTR не настроен</span>
           </span>
           <span v-if="!nodeIps(n).length" class="muted small">IP не привязаны.</span>
         </div>

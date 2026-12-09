@@ -647,3 +647,9 @@ CREATE TABLE IF NOT EXISTS server_installs (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at TIMESTAMPTZ
 );
+
+-- ---------- Личные серверы клиентов ----------
+-- Сервер с org_id — личный: его IP не входят в общие пулы, письма клиента уходят только с них (выход own-<org_id>).
+ALTER TABLE mta_nodes ADD COLUMN IF NOT EXISTS org_id BIGINT REFERENCES organizations (id) ON DELETE SET NULL;
+-- личный сервер недоступен: wait — письма ждут в очереди; shared — уходят по общей схеме
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS own_fallback TEXT NOT NULL DEFAULT 'wait';
