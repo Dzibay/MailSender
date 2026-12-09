@@ -518,3 +518,76 @@ CREATE TABLE IF NOT EXISTS postmaster_stats (
 );
 INSERT INTO app_settings (key, value) VALUES ('dnsbl_enabled','1'),('placement_interval_hours','12'),
     ('gpt_client_id',''),('gpt_client_secret',''),('gpt_refresh_token','') ON CONFLICT (key) DO NOTHING;
+
+-- ========== Этап 7: защита общей репутации, сторонние клиенты, тарифы ==========
+
+-- Тарифы: цена за 1000 писем и суточный лимит по умолчанию. Задаются в админке.
+CREATE TABLE IF NOT EXISTS tariffs (
+    id                BIGSERIAL PRIMARY KEY,
+    name              TEXT NOT NULL,
+    price_per_1000    NUMERIC(12, 2) NOT NULL DEFAULT 0,  -- рублей за 1000 писем
+    daily_limit       INT NOT NULL DEFAULT 0,             -- 0 — не трогать лимит клиента
+    description       TEXT NOT NULL DEFAULT '',
+    active            BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_client BOOLEAN NOT NULL DEFAULT FALSE;  -- сторонний клиент (не свой бренд)
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS tariff_id BIGINT REFERENCES tariffs (id) ON DELETE SET NULL;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS balance NUMERIC(14, 4) NOT NULL DEFAULT 0;  -- рубли
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score INT;                                  -- 0..100, NULL — мало данных
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score_details JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS score_at TIMESTAMPTZ;
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS limit_grown_at TIMESTAMPTZ;
+
+-- Движение денег: пополнение, списание за письма (одна строка на клиента в сутки), ручная правка
+CREATE TABLE IF NOT EXISTS org_ledger (
+    id         BIGSERIAL PRIMARY KEY,
+    org_id     BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    kind       TEXT NOT NULL,                       -- topup | charge | manual
+    amount     NUMERIC(14, 4) NOT NULL,             -- + пополнение, − списание
+    messages   INT NOT NULL DEFAULT 0,              -- для charge: сколько писем
+    ref        TEXT NOT NULL DEFAULT '',            -- id платежа / charge:<дата>
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_org_ledger_ref ON org_ledger (org_id, kind, ref) WHERE ref <> '';
+CREATE INDEX IF NOT EXISTS idx_org_ledger_org ON org_ledger (org_id, id DESC);
+
+-- Платежи ЮKassa
+CREATE TABLE IF NOT EXISTS payments (
+    id          BIGSERIAL PRIMARY KEY,
+    org_id      BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    user_id     BIGINT,
+    amount      NUMERIC(12, 2) NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'new',        -- new | pending | succeeded | canceled | error
+    provider_id TEXT NOT NULL DEFAULT '',
+    url         TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    paid_at     TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_payments_provider ON payments (provider_id) WHERE provider_id <> '';
+CREATE INDEX IF NOT EXISTS idx_payments_org ON payments (org_id, id DESC);
+
+-- Проверки рассылок перед отправкой (preflight): результат по содержимому письма
+CREATE TABLE IF NOT EXISTS preflight_checks (
+    hash       TEXT PRIMARY KEY,                    -- sha256 организации, темы и тела
+    org_id     BIGINT NOT NULL REFERENCES organizations (id) ON DELETE CASCADE,
+    subject    TEXT NOT NULL DEFAULT '',
+    ok         BOOLEAN NOT NULL,
+    score      INT NOT NULL DEFAULT 100,
+    problems   JSONB NOT NULL DEFAULT '[]'::jsonb,  -- [{code, text, fatal, penalty}]
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_preflight_org ON preflight_checks (org_id, created_at DESC);
+
+INSERT INTO app_settings (key, value) VALUES
+    ('preflight_enabled', '1'), ('preflight_min_score', '50'), ('preflight_max_kb', '500'),
+    ('rspamd_url', ''), ('rspamd_reject_score', '10'),
+    ('review_daily_limit', '100'), ('client_start_limit', '1000'),
+    ('client_limit_growth_pct', '50'), ('client_limit_max', '200000'), ('client_good_score', '90'),
+    ('clients_pool_enabled', '1'), ('default_tariff_id', ''),
+    ('yookassa_shop_id', ''), ('yookassa_secret_key', ''), ('yookassa_vat_code', '1'), ('topup_min_rub', '100')
+ON CONFLICT (key) DO NOTHING;

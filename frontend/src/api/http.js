@@ -28,6 +28,12 @@ export const ERRORS = {
   bad_header: 'Недопустимый заголовок письма.',
   org_paused: 'Отправка для этого клиента приостановлена.',
   daily_limit: 'Достигнут дневной лимит писем.',
+  preflight_failed: 'Рассылка не прошла проверку перед отправкой: исправьте письмо.',
+  no_balance: 'Не хватает денег на балансе. Пополните баланс.',
+  pay_off: 'Оплата пока не подключена. Напишите нам.',
+  pay_failed: 'Платёжная система не ответила. Попробуйте позже.',
+  bad_amount: 'Недопустимая сумма пополнения.',
+  tariff_in_use: 'Тариф назначен клиентам — сначала смените им тариф.',
   mta_unavailable: 'Почтовый сервер недоступен. Письмо в очереди, отправим позже.',
   suppressed: 'Все получатели в списке подавления (отписались, жаловались или адрес не существует).',
   bad_email: 'Некорректный адрес почты.',
@@ -79,7 +85,9 @@ export async function request(path, options = {}) {
   }
   if (!response.ok) {
     const code = typeof body.detail === 'string' ? body.detail : response.status === 422 ? 'invalid' : 'server'
-    throw new ApiError(code, response.status)
+    const err = new ApiError(code, response.status)
+    if (body.preflight) err.preflight = body.preflight
+    throw err
   }
   return body
 }

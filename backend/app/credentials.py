@@ -82,7 +82,7 @@ def verify_smtp(username: str, password: str, ip: str = "") -> dict | None:
         ).fetchone()
         if row is None or not hmac.compare_digest(row["secret_hash"], _hash(password)):
             return None
-        if row["disabled_at"] is not None or row["org_status"] != "active":
+        if row["disabled_at"] is not None or row["org_status"] not in ("active", "review"):
             return None
         conn.execute("UPDATE smtp_credentials SET last_used_at = NOW(), last_ip = %s WHERE id = %s",
                      (ip[:64], row["id"]))
@@ -144,7 +144,7 @@ def verify_api_key(key: str, ip: str = "", scope: str = "send") -> dict:
             raise DomainError("unauthorized", 401)
         if scope not in row["scopes"]:
             raise DomainError("forbidden", 403)
-        if row["org_status"] != "active":
+        if row["org_status"] not in ("active", "review"):
             raise DomainError("org_paused", 403)
         conn.execute("UPDATE api_keys SET last_used_at = NOW(), last_ip = %s WHERE id = %s", (ip[:64], row["id"]))
     return {"api_key_id": row["id"], "org_id": row["org_id"], "stream": row["stream"],

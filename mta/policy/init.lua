@@ -383,6 +383,16 @@ kumo.on('smtp_server_message_received', function(msg, conn_meta)
     msg:remove_all_named_headers(name)
   end
 
+  -- допуск: статус клиента, суточный лимит, баланс; массовая рассылка — проверка содержимого (preflight).
+  -- backend недоступен — не теряем письма, принимаем.
+  local okA, adm = pcall(backend_call, 'POST', '/mta/admit',
+    { org = tonumber(org_id), stream = msg:get_meta 'pch_stream' or 'transactional', content = msg:get_data() })
+  if okA and adm and adm.ok == false then
+    kumo.reject(adm.code or 550, adm.text or '5.7.1 Message rejected')
+  elseif not okA then
+    kumo.log_error('admit: backend недоступен: ' .. tostring(adm))
+  end
+
   local public_id = 'msg_' .. msg:id()
   msg:prepend_header('X-Pochtar-Id', public_id)
   msg:set_meta('pch_id', public_id)

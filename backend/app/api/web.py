@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, members, sending, stats, suppressions, webhooks
+from app import accounts, audit, billing, credentials, domains, members, preflight, sending, stats, suppressions, webhooks
 from app.db import pool
 from app.errors import DomainError
 from app.ratelimit import RateLimiter
@@ -488,3 +488,51 @@ def webhook_secret(org_id: int, webhook_id: int, request: Request, uid: int = De
     members.require_role(uid, org_id, "developer")
     _log(uid, "webhook.reveal_secret", org_id, {"id": webhook_id}, request)
     return {"secret": webhooks.reveal_secret(webhook_id, org_id)}
+
+
+# ---------- Баланс и оплата ----------
+
+class TopupIn(BaseModel):
+    amount: float = Field(gt=0, le=1_000_000)
+
+
+@router.get("/orgs/{org_id}/billing")
+def billing_get(org_id: int, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "viewer")
+    return billing.billing_info(org_id)
+
+
+@router.post("/orgs/{org_id}/billing/topup")
+def billing_topup(org_id: int, body: TopupIn, request: Request, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "admin")
+    with pool.connection() as conn:
+        email = conn.execute("SELECT email FROM users WHERE id = %s", (uid,)).fetchone()["email"]
+    res = billing.create_payment(org_id, uid, body.amount, email)
+    _log(uid, "billing.topup", org_id, {"amount": body.amount}, request)
+    return res
+
+
+@router.post("/orgs/{org_id}/billing/payments/{payment_id}/check")
+def billing_check(org_id: int, payment_id: int, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "viewer")
+    return billing.check_payment_of_org(org_id, payment_id)
+
+
+# ---------- Проверка рассылок ----------
+
+class PreflightIn(BaseModel):
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=5_000_000)
+    text: str = Field(default="", max_length=5_000_000)
+
+
+@router.get("/orgs/{org_id}/preflight")
+def preflight_list(org_id: int, uid: int = Depends(require_web_user)) -> list[dict]:
+    members.require_role(uid, org_id, "viewer")
+    return preflight.recent(org_id)
+
+
+@router.post("/orgs/{org_id}/preflight")
+def preflight_test(org_id: int, body: PreflightIn, uid: int = Depends(require_web_user)) -> dict:
+    members.require_role(uid, org_id, "developer")
+    return preflight.analyze(subject=body.subject, html=body.html, text=body.text)

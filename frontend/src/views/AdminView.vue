@@ -1,6 +1,9 @@
 <script setup>
 import { reactive, ref, watch } from 'vue'
 import AccessTab from '../components/admin/AccessTab.vue'
+import ClientsTab from '../components/admin/ClientsTab.vue'
+import PreflightTab from '../components/admin/PreflightTab.vue'
+import TariffsTab from '../components/admin/TariffsTab.vue'
 import DomainsTab from '../components/admin/DomainsTab.vue'
 import ExitsTab from '../components/admin/ExitsTab.vue'
 import InfraTab from '../components/admin/InfraTab.vue'
@@ -57,21 +60,6 @@ const audit = useAsync(() => adminApi.audit())
 const action = useAsync((fn) => fn())
 const notice = ref('')
 
-const newClient = reactive({ email: '', password: '', org_name: '' })
-async function createClient() {
-  if (await action.run(() => adminApi.createClient(newClient))) {
-    Object.assign(newClient, { email: '', password: '', org_name: '' })
-    clients.run()
-  }
-}
-async function setStatus(org, status) {
-  if (await action.run(() => adminApi.setClientStatus(org.id, status))) clients.run()
-}
-async function editLimit(org) {
-  const v = prompt(`Лимит писем в сутки для «${org.name}» (0 — без лимита):`, org.daily_limit)
-  if (v === null || !/^\d+$/.test(v.trim())) return
-  if (await action.run(() => adminApi.setClientLimit(org.id, Number(v)))) clients.run()
-}
 async function telegramTest() {
   const res = await action.run(() => adminApi.telegramTest())
   if (res) notice.value = res.ok ? 'Сообщение отправлено.' : 'Не дошло: проверьте токен, релей и получателей.'
@@ -79,13 +67,13 @@ async function telegramTest() {
 
 // вкладки-компоненты грузят свои данные сами; им нужен только список клиентов
 const loaders = {
-  overview, clients, audit, domains: clients, access: clients, messages: clients, stats: clients,
+  overview, audit, domains: clients, access: clients, messages: clients, stats: clients,
   suppressions: clients, webhooks: clients, settings,
 }
 watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immediate: true })
 
 const TABS = {
-  overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', domains: 'Домены', access: 'Доступы',
+  overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', tariffs: 'Тарифы', preflight: 'Проверка рассылок', domains: 'Домены', access: 'Доступы',
   messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
   exits: 'Выходы', queues: 'Очереди', reputation: 'Репутация', audit: 'Журнал действий', settings: 'Настройки',
 }
@@ -142,26 +130,9 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
       </table>
     </template>
 
-    <template v-if="tab === 'clients'">
-      <form class="card row wrap" @submit.prevent="createClient">
-        <input v-model="newClient.org_name" placeholder="Название" required minlength="2" />
-        <input v-model="newClient.email" type="email" placeholder="Почта владельца" required />
-        <input v-model="newClient.password" type="text" placeholder="Пароль (от 10 символов)" required />
-        <button class="btn" :disabled="action.loading.value">Добавить клиента</button>
-      </form>
-      <table v-if="clients.data.value">
-        <tr><th>#</th><th>Название</th><th>Владелец</th><th>Статус</th><th>Лимит/сутки</th><th></th></tr>
-        <tr v-for="c in clients.data.value" :key="c.id">
-          <td>{{ c.id }}</td><td>{{ c.name }}</td><td>{{ c.owner_email }}</td><td>{{ c.status }}</td><td>{{ c.daily_limit }}</td>
-          <td>
-            <button v-if="c.status !== 'active'" class="link" @click="setStatus(c, 'active')">Включить</button>
-            <button v-if="c.status === 'active'" class="link" @click="setStatus(c, 'paused')">Пауза</button>
-            <button class="link" @click="editLimit(c)">Лимит</button>
-          </td>
-        </tr>
-      </table>
-    </template>
-
+    <ClientsTab v-if="tab === 'clients'" @changed="clients.run()" />
+    <TariffsTab v-if="tab === 'tariffs'" />
+    <PreflightTab v-if="tab === 'preflight'" />
     <DomainsTab v-if="tab === 'domains'" :orgs="clients.data.value || []" />
     <AccessTab v-if="tab === 'access'" :orgs="clients.data.value || []" />
     <MessagesTab v-if="tab === 'messages'" :orgs="clients.data.value || []" />

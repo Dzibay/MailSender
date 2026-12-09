@@ -32,6 +32,11 @@ export function orgApi(orgId) {
   const del = (path) => request(`${base}${path}`, { method: 'DELETE' })
   return {
     members: () => request(`${base}/members`),
+    billing: () => request(`${base}/billing`),
+    topup: (amount) => post(`${base}/billing/topup`, { amount }),
+    checkPayment: (id) => post(`${base}/billing/payments/${id}/check`),
+    preflightChecks: () => request(`${base}/preflight`),
+    preflightTest: (payload) => post(`${base}/preflight`, payload),
     invite: (email, role) => post(`${base}/members`, { email, role }),
     revokeInvite: (id) => del(`/invites/${id}`),
     setRole: (userId, role) => post(`${base}/members/${userId}/role`, { role }),

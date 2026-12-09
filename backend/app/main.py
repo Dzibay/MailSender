@@ -9,6 +9,7 @@ from app.api.mta import router as mta_router
 from app.api.public import router as public_router
 from app.api.unsub import router as unsub_router
 from app.api.web import router as web_router
+from app.api.yookassa import router as yookassa_router
 from app.config import settings
 from app.db import ensure_schema, pool
 from app.errors import DomainError
@@ -30,7 +31,10 @@ app = FastAPI(title=settings.app_name, lifespan=lifespan, docs_url=None, redoc_u
 
 @app.exception_handler(DomainError)
 def domain_error(_request: Request, exc: DomainError) -> JSONResponse:
-    return JSONResponse(status_code=exc.status, content={"detail": exc.code})
+    content = {"detail": exc.code}
+    if getattr(exc, "result", None) is not None:
+        content["preflight"] = exc.result   # что именно не так с рассылкой
+    return JSONResponse(status_code=exc.status, content=content)
 
 
 @app.get("/api/health")
@@ -43,3 +47,4 @@ app.include_router(admin_router, prefix="/api/admin")
 app.include_router(mta_router, prefix="/api")
 app.include_router(public_router, prefix="/api")
 app.include_router(unsub_router, prefix="/api")
+app.include_router(yookassa_router, prefix="/api")

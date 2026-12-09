@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, reputation, routing, sending, smart, stats, suppressions, system_mail, webhooks
+from app import accounts, audit, billing, clients as clients_mod, credentials, domains, preflight, reputation, routing, sending, smart, stats, suppressions, system_mail, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -28,6 +28,37 @@ class ClientIn(BaseModel):
     email: EmailStr
     password: str = Field(min_length=1, max_length=200)
     org_name: str = Field(min_length=2, max_length=120)
+    is_client: bool = False   # сторонний клиент: пул clients, тариф, автопауза
+
+
+class ClientUpdateIn(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    status: str | None = None
+    paused_reason: str = Field(default="", max_length=300)
+    daily_limit: int | None = Field(default=None, ge=0, le=10_000_000)
+    is_client: bool | None = None
+    tariff_id: int | None = None
+    note: str | None = Field(default=None, max_length=1000)
+    set_tariff: bool = False   # tariff_id=None означает «снять тариф» только при set_tariff
+
+
+class BalanceIn(BaseModel):
+    amount: float = Field(ge=-10_000_000, le=10_000_000)
+    note: str = Field(default="", max_length=300)
+
+
+class TariffIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    price_per_1000: float = Field(ge=0, le=1_000_000)
+    daily_limit: int = Field(default=0, ge=0, le=10_000_000)
+    description: str = Field(default="", max_length=500)
+    active: bool = True
+
+
+class PreflightIn(BaseModel):
+    subject: str = Field(default="", max_length=998)
+    html: str = Field(default="", max_length=5_000_000)
+    text: str = Field(default="", max_length=5_000_000)
 
 
 class OrgStatusIn(BaseModel):
@@ -68,14 +99,87 @@ def overview() -> dict:
 
 @protected.get("/clients")
 def clients() -> list[dict]:
-    return accounts.list_organizations()
+    return clients_mod.list_clients()
 
 
 @protected.post("/clients")
 def create_client(body: ClientIn, request: Request) -> dict:
-    result = accounts.create_account(body.email, body.password, body.org_name, status="active")
-    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email}, ip=_ip(request))
+    result = accounts.create_account(body.email, body.password, body.org_name, status="active",
+                                     is_client=body.is_client)
+    audit.log_action("client.create", f"org:{result['org_id']}", {"email": body.email, "is_client": body.is_client},
+                     ip=_ip(request))
     return result
+
+
+@protected.post("/clients/{org_id}")
+def client_update(org_id: int, body: ClientUpdateIn, request: Request) -> dict:
+    data = body.model_dump(exclude_none=True, exclude={"set_tariff"})
+    if body.set_tariff:
+        data["tariff_id"] = body.tariff_id
+    if "status" not in data:
+        data.pop("paused_reason", None)
+    clients_mod.update_client(org_id, data)
+    audit.log_action("client.update", f"org:{org_id}", data, ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/clients/{org_id}/billing")
+def client_billing(org_id: int) -> dict:
+    return billing.billing_info(org_id)
+
+
+@protected.post("/clients/{org_id}/balance")
+def client_balance(org_id: int, body: BalanceIn, request: Request) -> dict:
+    row = billing.adjust_balance(org_id, body.amount, body.note)
+    audit.log_action("client.balance", f"org:{org_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True, "balance": row["balance"]}
+
+
+@protected.post("/clients/score")
+def clients_score(request: Request) -> dict:
+    paused = clients_mod.score_all()
+    audit.log_action("clients.score", "clients", {"paused": paused}, ip=_ip(request))
+    return {"paused": paused}
+
+
+# ---------- Тарифы ----------
+
+@protected.get("/tariffs")
+def tariffs() -> list[dict]:
+    return billing.list_tariffs()
+
+
+@protected.post("/tariffs")
+def tariff_create(body: TariffIn, request: Request) -> dict:
+    row = billing.save_tariff(None, body.model_dump())
+    audit.log_action("tariff.create", f"tariff:{row['id']}", body.model_dump(), ip=_ip(request))
+    return row
+
+
+@protected.post("/tariffs/{tariff_id}")
+def tariff_update(tariff_id: int, body: TariffIn, request: Request) -> dict:
+    row = billing.save_tariff(tariff_id, body.model_dump())
+    audit.log_action("tariff.update", f"tariff:{tariff_id}", body.model_dump(), ip=_ip(request))
+    return row
+
+
+@protected.delete("/tariffs/{tariff_id}")
+def tariff_delete(tariff_id: int, request: Request) -> dict:
+    billing.delete_tariff(tariff_id)
+    audit.log_action("tariff.delete", f"tariff:{tariff_id}", {}, ip=_ip(request))
+    return {"ok": True}
+
+
+# ---------- Проверка рассылок (preflight) ----------
+
+@protected.get("/preflight")
+def preflight_list(org_id: int | None = None) -> list[dict]:
+    return preflight.recent(org_id)
+
+
+@protected.post("/preflight/test")
+def preflight_test(body: PreflightIn) -> dict:
+    return preflight.analyze(subject=body.subject, html=body.html, text=body.text)
 
 
 @protected.post("/clients/{org_id}/status")
@@ -730,9 +834,25 @@ SETTINGS = {
     "gpt_client_id": "Google Postmaster Tools: OAuth client ID",
     "gpt_client_secret": "Google Postmaster Tools: OAuth client secret",
     "gpt_refresh_token": "Google Postmaster Tools: refresh token (доступ postmaster.readonly)",
+    "preflight_enabled": "Проверка массовых рассылок перед отправкой (1/0)",
+    "preflight_min_score": "…минимальная оценка письма (0–100), ниже — не отправляем",
+    "preflight_max_kb": "…максимальный вес письма, КБ",
+    "rspamd_url": "Адрес rspamd для проверки на спам, например http://rspamd:11333 (пусто — без него)",
+    "rspamd_reject_score": "…сколько баллов rspamd — блок рассылки",
+    "review_daily_limit": "Лимит писем в сутки для клиента «на проверке»",
+    "client_start_limit": "Стартовый суточный лимит нового стороннего клиента",
+    "client_limit_growth_pct": "Рост лимита хорошего клиента за сутки, %",
+    "client_limit_max": "…до какого лимита растить автоматически",
+    "client_good_score": "…минимальная оценка клиента (0–100) для роста лимита",
+    "clients_pool_enabled": "Сторонние клиенты — через отдельный пул IP «clients» (1/0)",
+    "default_tariff_id": "Тариф по умолчанию для новых клиентов (номер тарифа, пусто — без тарифа)",
+    "yookassa_shop_id": "ЮKassa: shopId",
+    "yookassa_secret_key": "ЮKassa: секретный ключ",
+    "yookassa_vat_code": "ЮKassa: код НДС для чека (1 — без НДС)",
+    "topup_min_rub": "Минимальное пополнение баланса, ₽",
 }
 # хранятся зашифрованными, в админку отдаются маской
-SECRET_SETTINGS = {"gpt_client_secret", "gpt_refresh_token"}
+SECRET_SETTINGS = {"gpt_client_secret", "gpt_refresh_token", "yookassa_secret_key"}
 MASK = "••••••"
 
 

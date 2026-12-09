@@ -28,13 +28,19 @@ def create_user(conn, email: str, password: str, *, verified: bool = False) -> i
     return row["id"]
 
 
-def create_account(email: str, password: str, org_name: str, *, status: str = "review") -> dict:
+def create_account(email: str, password: str, org_name: str, *, status: str = "review",
+                   is_client: bool | None = None) -> dict:
     """Новая организация + её владелец. status='active' — когда клиента заводит админ (почта считается проверенной)."""
     with pool.connection() as conn, conn.transaction():
         uid = create_user(conn, email, password, verified=status == "active")
         org = conn.execute("INSERT INTO organizations (name, status) VALUES (%s, %s) RETURNING id",
                            (org_name.strip(), status)).fetchone()
         conn.execute("INSERT INTO org_members (org_id, user_id, role) VALUES (%s, %s, 'owner')", (org["id"], uid))
+        if is_client is None:
+            is_client = status == "review"     # сам зарегистрировался — сторонний клиент
+        if is_client:
+            from app.clients import setup_new_client  # noqa: PLC0415
+            setup_new_client(conn, org["id"])
     return {"user_id": uid, "org_id": org["id"]}
 
 

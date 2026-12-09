@@ -135,6 +135,13 @@ def build_node_config(conn, node: str) -> dict:
     from app import smart  # noqa: PLC0415 — smart импортирует routing
     from app.settings_store import get_setting  # noqa: PLC0415
 
+    # сторонние клиенты — в отдельный пул «clients» (после их собственных правил), чтобы не портили IP своих брендов
+    if get_setting("clients_pool_enabled", "1") == "1" and usable("clients"):
+        at = sum(1 for r in routes if r["org"])
+        extra = [{"stream": "*", "provider": "*", "org": o["id"], "exits": [{"name": "clients", "weight": 1}]}
+                 for o in conn.execute("SELECT id FROM organizations WHERE is_client ORDER BY id").fetchall()]
+        routes[at:at] = extra
+
     # блоки и тормоза умной отправки: выход × провайдер
     blocks, throttles = smart.node_blocks(conn)
     for exit_name, per in throttles.items():

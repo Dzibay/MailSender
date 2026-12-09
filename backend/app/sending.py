@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
-from app import stats, suppressions, unsubscribe, webhooks
+from app import billing, clients, preflight, stats, suppressions, unsubscribe, webhooks
 from app.config import settings
 from app.credentials import STREAMS
 from app.db import pool
@@ -86,13 +86,17 @@ def _check_custom_headers(headers: dict[str, str]) -> None:
 
 
 def _check_limits(conn, org_id: int, count: int) -> None:
-    org = conn.execute("SELECT status, daily_limit FROM organizations WHERE id = %s", (org_id,)).fetchone()
-    if org is None or org["status"] != "active":
-        raise DomainError("org_paused", 403)
-    sent = conn.execute("SELECT COUNT(*)::int AS n FROM messages WHERE org_id = %s AND created_at > NOW() - INTERVAL '1 day'",
-                        (org_id,)).fetchone()["n"]
-    if sent + count > org["daily_limit"]:
-        raise DomainError("daily_limit", 429)
+    clients.admit(conn, org_id, count)   # статус, суточный лимит (на проверке — меньше)
+
+
+def _personalize(body: str, unsub: str) -> str:
+    return body.replace(preflight.UNSUB_PLACEHOLDER, unsub) if body and unsub else body
+
+
+class PreflightFailed(DomainError):
+    def __init__(self, result: dict) -> None:
+        super().__init__("preflight_failed", 422)
+        self.result = result
 
 
 def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str = "api",
@@ -123,6 +127,14 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
     tags = [t.strip()[:64] for t in (data.get("tags") or []) if t.strip()][:10]
     metadata = data.get("metadata") or {}
     idem = idempotency_key.strip()[:200]
+    paid = source not in ("test", "system")
+
+    # массовая рассылка: проверка содержимого до приёма (результат кэшируется на сутки)
+    if stream == "bulk" and paid:
+        check = preflight.check(org_id, subject=data["subject"], html=data.get("html") or "",
+                                text=data.get("text") or "", has_unsubscribe=bool(data.get("unsubscribe_url")))
+        if not check["ok"]:
+            raise PreflightFailed(check)
 
     results, to_inject = [], []
     with pool.connection() as conn, conn.transaction():
@@ -148,10 +160,13 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
             unsub = data.get("unsubscribe_url") or ""
             if not unsub and stream == "bulk":
                 unsub = unsubscribe.url_for(public_id)   # массовым письмам отписка обязательна (Gmail, Mail.ru)
+            link = unsub or unsubscribe.url_for(public_id)
             raw = build_mime(public_id=public_id, org_id=org_id, stream=stream, from_email=from_email,
                              from_name=data["from"].get("name") or "", to_email=to_email,
-                             to_name=rcpt.get("name") or "", subject=data["subject"], html=data.get("html") or "",
-                             text=data.get("text") or "", reply_to=data.get("reply_to") or "", headers=headers,
+                             to_name=rcpt.get("name") or "", subject=data["subject"],
+                             html=_personalize(data.get("html") or "", link),
+                             text=_personalize(data.get("text") or "", link), reply_to=data.get("reply_to") or "",
+                             headers=headers,
                              unsubscribe_url=unsub, exit_name=exit_name)
             if len(raw) > MAX_SIZE:
                 raise DomainError("too_large", 413)
@@ -168,6 +183,8 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
             stats.bump(conn, org_id, stream, "accepted")
             to_inject.append(row["id"])
             results.append({"id": public_id, "to": to_email, "status": "queued"})
+        if paid:
+            billing.charge(conn, org_id, len(to_inject))   # не хватает денег — откат, no_balance
 
     for message_id in to_inject:
         if not inject(message_id):

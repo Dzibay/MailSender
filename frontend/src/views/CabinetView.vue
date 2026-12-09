@@ -9,6 +9,8 @@ import SuppressionsTab from '../components/admin/SuppressionsTab.vue'
 import WebhooksTab from '../components/admin/WebhooksTab.vue'
 import MembersTab from '../components/cabinet/MembersTab.vue'
 import SecurityTab from '../components/cabinet/SecurityTab.vue'
+import BillingTab from '../components/cabinet/BillingTab.vue'
+import PreflightTab from '../components/admin/PreflightTab.vue'
 import { orgApi, webApi } from '../api/web'
 import { useAsync } from '../composables/useAsync'
 import { clearSession } from '../composables/useSession'
@@ -36,11 +38,13 @@ const ALL_TABS = [
   { key: 'access', label: 'Ключи и SMTP', min: 1 },
   { key: 'webhooks', label: 'Вебхуки', min: 1 },
   { key: 'suppressions', label: 'Подавления', min: 0 },
+  { key: 'preflight', label: 'Проверка писем', min: 0 },
+  { key: 'billing', label: 'Баланс', min: 0 },
   { key: 'members', label: 'Команда', min: 0 },
   { key: 'security', label: 'Безопасность', min: -1 },
 ]
 const tabs = computed(() => ALL_TABS.filter((t) => t.min < 0 || (org.value && level.value >= t.min)))
-const tab = ref('domains')
+const tab = ref(route.query.pay ? 'billing' : 'domains')
 watch(tabs, (list) => { if (!list.some((t) => t.key === tab.value)) tab.value = list[0].key })
 
 // подтверждение почты
@@ -107,6 +111,8 @@ function logout() {
         <AccessTab v-if="tab === 'access'" :api="api" scoped />
         <WebhooksTab v-if="tab === 'webhooks'" :api="api" scoped />
         <SuppressionsTab v-if="tab === 'suppressions'" :api="api" scoped :readonly="level < 1" />
+        <PreflightTab v-if="tab === 'preflight'" :api="api" scoped :readonly="level < 1" />
+        <BillingTab v-if="tab === 'billing'" :key="org.id" :api="api" :can-pay="level >= 2" />
         <MembersTab v-if="tab === 'members'" :api="api" :role="org.role" :my-id="me.id" @left="orgId = 0; run()" />
       </div>
       <SecurityTab v-if="tab === 'security'" :me="me" @changed="run" />

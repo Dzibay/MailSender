@@ -29,6 +29,17 @@ def auth(body: AuthIn) -> dict:
     return mta.smtp_auth(body.username, body.password, body.ip)
 
 
+class AdmitIn(BaseModel):
+    org: int
+    stream: str = Field(default="transactional", max_length=20)
+    content: str = Field(default="", max_length=12_000_000)
+
+
+@router.post("/admit")
+def admit(body: AdmitIn) -> dict:
+    return mta.admit(body.org, body.stream, body.content)
+
+
 @router.get("/dkim")
 def dkim(domain: str) -> dict:
     return mta.dkim(domain[:253])

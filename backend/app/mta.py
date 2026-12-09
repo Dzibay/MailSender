@@ -40,6 +40,34 @@ def smtp_auth(username: str, password: str, ip: str) -> dict:
             "credential_id": cred["credential_id"], "domains": allowed}
 
 
+def admit(org_id: int, stream: str, content: str) -> dict:
+    """Письмо по SMTP перед приёмом: статус клиента, лимит, баланс, для рассылки — preflight.
+    ok=False → KumoMTA отклоняет письмо с этим текстом (клиент видит его в ответе SMTP)."""
+    from app import billing, clients, preflight  # noqa: PLC0415
+    texts = {"org_paused": "Account is paused, contact support",
+             "daily_limit": "Daily sending limit reached",
+             "no_balance": "Insufficient balance, top up your account"}
+    try:
+        if stream == "bulk":
+            raw = content.encode("utf-8", "replace")
+            parsed = preflight.parse_raw(raw)
+            res = preflight.check(org_id, raw=raw, size=len(raw), **parsed)
+            if not res["ok"]:
+                worst = next((p for p in res["problems"] if p["fatal"]), (res["problems"] or [{"code": "score"}])[0])
+                return {"ok": False, "code": 554, "text": f"5.7.1 Bulk message rejected by preflight check: {worst['code']}"
+                        f" (score {res['score']}), see your dashboard"}
+        with pool.connection() as conn, conn.transaction():
+            clients.admit(conn, org_id, 1)
+            billing.charge(conn, org_id, 1)
+    except Exception as exc:   # noqa: BLE001 — DomainError с понятным кодом, иное пропускаем (не роняем приём)
+        code = getattr(exc, "code", "")
+        if code in texts:
+            return {"ok": False, "code": 550 if code != "daily_limit" else 452,
+                    "text": ("5.7.1 " if code != "daily_limit" else "4.5.3 ") + texts[code]}
+        log.exception("admit org %s", org_id)
+    return {"ok": True}
+
+
 def dkim(domain: str) -> dict:
     info = domains.signing_info(domain)
     return {"ok": True, **info} if info else {"ok": False}
