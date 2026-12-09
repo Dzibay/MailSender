@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     public_base_url: str = ""     # пусто — https://SITE_ADDRESS
     admin_password: str = ""
     admin_token_secret: str = ""
-    admin_token_ttl_hours: int = 12
+    admin_token_ttl_hours: int = 24 * 14   # вход в админку держится 14 дней
     admin_email: str = ""         # куда слать код входа в админку (2FA); можно задать в админке
     web_session_secret: str = ""
     web_session_ttl_days: int = 30
