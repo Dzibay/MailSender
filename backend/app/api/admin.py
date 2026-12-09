@@ -9,6 +9,7 @@ from app.db import pool
 from app.errors import DomainError
 from app.jobs import queue_stats
 from app.notify import send_to_admins
+from app import settings_schema
 from app.settings_store import get_setting, set_settings
 from app.token_crypto import encrypt_secret
 
@@ -900,57 +901,8 @@ def google_fetch(request: Request) -> dict:
 
 
 # ---------- Настройки платформы (app_settings) ----------
-# Только известные ключи; секреты (появятся на этапе 7) отдаются замаскированными
-SETTINGS = {
-    "registration_open": "Открытая регистрация (1 — да, 0 — нет)",
-    "system_org_id": "Организация, от имени которой уходят служебные письма (коды, приглашения)",
-    "system_from_email": "Адрес служебных писем, например no-reply@pochtar.org (домен подтверждён у этой организации)",
-    "admin_email": "Почта для кода входа в админку (пусто — вход только по паролю)",
-    "autopause_ip_bounce_pct": "Автопауза IP у провайдера: доля отказов за час, %",
-    "autopause_ip_min_sent": "…если отправлено с IP этому провайдеру за час не меньше",
-    "autopause_org_bounce_pct": "Автопауза клиента: доля жёстких отказов за сутки, %",
-    "autopause_org_complaint_pct": "Автопауза клиента: доля жалоб за сутки, %",
-    "autopause_org_min_sent": "…если клиент отправил за сутки не меньше",
-    "smart_enabled": "Умная отправка: снимать выход у провайдера при блоках и тормозить при «слишком быстро» (1/0)",
-    "smart_block_hours": "…на сколько часов снимать выход при блоке",
-    "smart_block_min": "…сколько ответов «блок/спам» за 15 минут нужно для снятия",
-    "smart_throttle_min": "…сколько ответов «слишком быстро» за 15 минут нужно для тормоза",
-    "failover_transactional": "Запасной выход транзакционных писем (пул или ext-…), если основной не принимают",
-    "failover_bulk": "Запасной выход рассылок (пул или ext-…), если основной не принимают",
-    "failover_attempts": "…после скольких временных отказов переводить письмо на запасной выход",
-    "warmup_auto": "Автопрогрев IP: раз в сутки поднимать потолки при хороших показателях (1/0)",
-    "warmup_growth_pct": "…на сколько процентов поднимать потолок за сутки",
-    "warmup_target_per_hour": "…потолок (писем в час), после которого IP считается прогретым",
-    "dnsbl_enabled": "Проверка IP и доменов по чёрным спискам раз в час (1/0)",
-    "placement_interval_hours": "Как часто слать проверочные письма в свои ящики, часов (0 — выключено)",
-    "gpt_client_id": "Google Postmaster Tools: OAuth client ID",
-    "gpt_client_secret": "Google Postmaster Tools: OAuth client secret",
-    "gpt_refresh_token": "Google Postmaster Tools: refresh token (доступ postmaster.readonly)",
-    "preflight_enabled": "Проверка массовых рассылок перед отправкой (1/0)",
-    "preflight_min_score": "…минимальная оценка письма (0–100), ниже — не отправляем",
-    "preflight_max_kb": "…максимальный вес письма, КБ",
-    "rspamd_url": "Адрес rspamd для проверки на спам, например http://rspamd:11333 (пусто — без него)",
-    "rspamd_reject_score": "…сколько баллов rspamd — блок рассылки",
-    "review_daily_limit": "Лимит писем в сутки для клиента «на проверке»",
-    "client_start_limit": "Стартовый суточный лимит нового клиента",
-    "client_limit_growth_pct": "Рост лимита хорошего клиента за сутки, %",
-    "client_limit_max": "…до какого лимита растить автоматически",
-    "client_good_score": "…минимальная оценка клиента (0–100) для роста лимита",
-    "new_client_trust": "Новые клиенты попадают в пулы: start — стартовые, trusted — основные",
-    "trust_auto": "Переводить клиентов между стартовыми и основными пулами по рейтингу (1/0)",
-    "trust_min_days": "Доверие: в стартовом пуле не меньше, дней (с регистрации)",
-    "trust_min_delivered": "…и доставлено за 30 дней не меньше, писем",
-    "trust_min_score": "…и оценка за 30 дней не ниже (0–100) — тогда в доверенные",
-    "trust_drop_score": "Доверие: оценка за 7 дней ниже этой (0–100) — обратно в стартовый пул",
-    "trust_drop_min_sent": "…если за 7 дней писем не меньше",
-    "default_tariff_id": "Тариф по умолчанию для новых клиентов (номер тарифа, пусто — без тарифа)",
-    "yookassa_shop_id": "ЮKassa: shopId",
-    "yookassa_secret_key": "ЮKassa: секретный ключ",
-    "yookassa_vat_code": "ЮKassa: код НДС для чека (1 — без НДС)",
-    "topup_min_rub": "Минимальное пополнение баланса, ₽",
-}
-# хранятся зашифрованными, в админку отдаются маской
-SECRET_SETTINGS = {"gpt_client_secret", "gpt_refresh_token", "yookassa_secret_key"}
+# Разделы, подписи и типы — в settings_schema; секреты хранятся зашифрованными и отдаются маской
+SECRET_SETTINGS = settings_schema.SECRETS
 MASK = "••••••"
 
 
@@ -967,17 +919,35 @@ def settings_get() -> dict:
     def shown(k: str) -> str:
         v = get_setting(k)
         return (MASK if v else "") if k in SECRET_SETTINGS else v
-    return {"items": [{"key": k, "label": label, "value": shown(k)} for k, label in SETTINGS.items()],
-            "mail_ready": system_mail.configured()}
+    groups = [{**g, "fields": [{**f, "value": shown(f["key"])} for f in g["fields"]]}
+              for g in settings_schema.GROUPS]
+    # старый плоский список — для мест, которым нужны только значения (доска клиентов)
+    items = [{"key": f["key"], "label": f["label"], "value": f["value"]} for g in groups for f in g["fields"]]
+    return {"groups": groups, "items": items, "mail_ready": system_mail.configured()}
 
 
 @protected.post("/settings")
 def settings_save(body: SettingsIn, request: Request) -> dict:
-    values = {k: v.strip()[:2000] for k, v in body.values.items() if k in SETTINGS}
-    for k in SECRET_SETTINGS & values.keys():
-        if values[k] == MASK:
-            del values[k]          # не меняли
+    values, bad = {}, []
+    for k, v in body.values.items():
+        if k not in settings_schema.FIELDS:
+            continue
+        if k in SECRET_SETTINGS and v == MASK:
+            continue               # секрет не меняли
+        c = settings_schema.clean(k, v)
+        if c is None:
+            bad.append(k)
         else:
+            values[k] = c
+    exits = [k for k in values if settings_schema.FIELDS[k]["type"] == "exit" and values[k]]
+    if exits:
+        with pool.connection() as conn:
+            known, owned = routing.known_exits(conn), routing.owned_exits(conn)
+        bad += [k for k in exits if values[k] not in known or values[k] in owned]
+    if bad:
+        raise DomainError("bad_setting", 422)
+    for k in SECRET_SETTINGS & values.keys():
+        if values[k]:
             values[k] = encrypt_secret(values[k])
     set_settings(values)
     audit.log_action("settings.save", "app_settings",

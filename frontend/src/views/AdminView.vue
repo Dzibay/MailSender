@@ -1,8 +1,9 @@
 <script setup>
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AccessTab from '../components/admin/AccessTab.vue'
 import ClientsTab from '../components/admin/ClientsTab.vue'
+import SettingsTab from '../components/admin/SettingsTab.vue'
 import DashboardTab from '../components/admin/DashboardTab.vue'
 import PreflightTab from '../components/admin/PreflightTab.vue'
 import TemplatesTab from '../components/admin/TemplatesTab.vue'
@@ -94,28 +95,12 @@ const TITLES = {
   infra: ['IP и прогрев', 'Почтовые узлы, IP-адреса, потолки прогрева и внешние SMTP.'],
   queues: ['Очереди', 'Фоновые задачи и письма в очереди.'],
   reputation: ['Репутация', 'Чёрные списки, PTR, «Входящие или спам», Google Postmaster.'],
-  settings: ['Настройки', 'Ключи интеграций и служебная почта.'],
+  settings: ['Настройки', 'Как платформа работает: лимиты, пулы, автопауза, прогрев, оплата. По разделам.'],
   audit: ['Журнал действий', 'Кто, что и когда менял в админке.'],
 }
 const q = route.query.tab
 const tab = ref(typeof q === 'string' && KEYS.includes(q) ? q : 'dashboard')
 watch(tab, (t) => router.replace({ query: { ...route.query, tab: t === 'dashboard' ? undefined : t } }))
-
-// настройки платформы
-const settings = useAsync(() => adminApi.settings())
-const settingsForm = reactive({})
-watch(() => settings.data.value, (d) => d && d.items.forEach((i) => { settingsForm[i.key] = i.value }))
-async function saveSettings() {
-  if (await action.run(() => adminApi.saveSettings({ ...settingsForm }))) {
-    notice.value = 'Настройки сохранены.'
-    settings.run()
-  }
-}
-const testTo = ref('')
-async function testMail() {
-  const res = await action.run(() => adminApi.settingsTestMail(testTo.value))
-  if (res) notice.value = res.ok ? 'Письмо отправлено.' : 'Не ушло: проверьте организацию, адрес отправителя и почтовый узел.'
-}
 
 const clients = useAsync(() => adminApi.clients())
 const audit = useAsync(() => adminApi.audit())
@@ -125,7 +110,7 @@ const notice = ref('')
 // вкладки-компоненты грузят свои данные сами; некоторым нужен список клиентов
 const loaders = {
   audit, domains: clients, access: clients, messages: clients, stats: clients, templates: clients,
-  suppressions: clients, webhooks: clients, settings,
+  suppressions: clients, webhooks: clients, settings: clients,
 }
 watch([isAdmin, tab], () => {
   notice.value = ''
@@ -182,22 +167,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <SuppressionsTab v-if="tab === 'suppressions'" :orgs="orgs" />
     <WebhooksTab v-if="tab === 'webhooks'" :orgs="orgs" />
 
-    <template v-if="tab === 'settings' && settings.data.value">
-      <p :class="settings.data.value.mail_ready ? 'notice small' : 'notice warn small'">
-        Служебная почта (коды, приглашения, сброс пароля):
-        {{ settings.data.value.mail_ready ? 'настроена' : 'не настроена — укажите организацию и адрес, домен должен быть подтверждён' }}.
-      </p>
-      <form class="card settings" @submit.prevent="saveSettings">
-        <label v-for="i in settings.data.value.items" :key="i.key">{{ i.label }}
-          <input v-model="settingsForm[i.key]" :placeholder="i.key" />
-        </label>
-        <button class="btn" :disabled="action.loading.value">Сохранить</button>
-      </form>
-      <form class="card row wrap" @submit.prevent="testMail">
-        <input v-model="testTo" type="email" placeholder="Куда прислать проверку" required class="grow" />
-        <button class="btn ghost" :disabled="action.loading.value">Проверить служебную почту</button>
-      </form>
-    </template>
+    <SettingsTab v-if="tab === 'settings'" :orgs="orgs" @go="tab = $event" />
 
     <div v-if="tab === 'audit' && audit.data.value" class="table-wrap">
       <table>
@@ -213,7 +183,4 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 <style scoped>
 .login-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
 .login-brand b { display: block; font-size: 20px; }
-.settings { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px 16px; }
-.settings > label { margin: 0; }
-.settings > .btn { justify-self: start; grid-column: 1 / -1; }
 </style>
