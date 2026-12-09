@@ -56,6 +56,14 @@ export const adminApi = {
 
   // выходы, правила маршрутизации, очереди KumoMTA
   exits: () => request('/api/admin/exits'),
+  reputation: () => request('/api/admin/reputation'),
+  dnsblCheck: () => post('/api/admin/reputation/dnsbl/check', {}),
+  saveMailbox: (id, body) => post(id ? `/api/admin/reputation/mailboxes/${id}` : '/api/admin/reputation/mailboxes', body),
+  deleteMailbox: (id) => request(`/api/admin/reputation/mailboxes/${id}`, { method: 'DELETE' }),
+  checkMailbox: (id) => post(`/api/admin/reputation/mailboxes/${id}/check`, {}),
+  placementRun: () => post('/api/admin/reputation/placement/run', {}),
+  placementCheck: () => post('/api/admin/reputation/placement/check', {}),
+  googleFetch: () => post('/api/admin/reputation/google/fetch', {}),
   addBlock: (body) => post('/api/admin/exits/blocks', body),
   liftBlock: (id) => post(`/api/admin/exits/blocks/${id}/lift`, {}),
   saveRule: (id, payload) => post(id ? `/api/admin/routing/rules/${id}` : '/api/admin/routing/rules', payload),

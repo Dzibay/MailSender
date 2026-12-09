@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, routing, sending, smart, stats, suppressions, system_mail, webhooks
+from app import accounts, audit, credentials, domains, reputation, routing, sending, smart, stats, suppressions, system_mail, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -10,6 +10,7 @@ from app.errors import DomainError
 from app.jobs import queue_stats
 from app.notify import send_to_admins
 from app.settings_store import get_setting, set_settings
+from app.token_crypto import encrypt_secret
 
 router = APIRouter()
 protected = APIRouter(dependencies=[Depends(require_admin)])
@@ -455,6 +456,16 @@ class BlockIn(BaseModel):
     reason: str = Field(default="", max_length=300)
 
 
+class MailboxIn(BaseModel):
+    provider: str = Field(max_length=20)
+    email: EmailStr
+    imap_host: str = Field(default="", max_length=253)
+    imap_port: int = Field(default=993, ge=1, le=65535)
+    username: str = Field(default="", max_length=200)
+    password: str = Field(default="", max_length=500)
+    enabled: bool = True
+
+
 class ResumeIn(BaseModel):
     node_id: int
     id: str = Field(min_length=1, max_length=100)
@@ -631,6 +642,68 @@ def queue_bounce(body: QueueActionIn, request: Request) -> dict:
     return result
 
 
+# ---------- Репутация ----------
+
+@protected.get("/reputation")
+def reputation_overview() -> dict:
+    return reputation.overview()
+
+
+@protected.post("/reputation/dnsbl/check")
+def reputation_dnsbl(request: Request) -> dict:
+    result = reputation.check_dnsbl()
+    audit.log_action("reputation.dnsbl_check", "all", result, ip=_ip(request))
+    return result
+
+
+@protected.post("/reputation/mailboxes")
+def mailbox_create(body: MailboxIn, request: Request) -> dict:
+    result = reputation.save_mailbox(None, body.model_dump())
+    audit.log_action("reputation.mailbox.create", body.email, body.model_dump(exclude={"password"}), ip=_ip(request))
+    return result
+
+
+@protected.post("/reputation/mailboxes/{mailbox_id}")
+def mailbox_update(mailbox_id: int, body: MailboxIn, request: Request) -> dict:
+    result = reputation.save_mailbox(mailbox_id, body.model_dump())
+    audit.log_action("reputation.mailbox.update", f"mailbox:{mailbox_id}",
+                     {**body.model_dump(exclude={"password"}), "password_changed": bool(body.password)}, ip=_ip(request))
+    return result
+
+
+@protected.delete("/reputation/mailboxes/{mailbox_id}")
+def mailbox_delete(mailbox_id: int, request: Request) -> dict:
+    reputation.delete_mailbox(mailbox_id)
+    audit.log_action("reputation.mailbox.delete", f"mailbox:{mailbox_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/reputation/mailboxes/{mailbox_id}/check")
+def mailbox_check(mailbox_id: int, request: Request) -> dict:
+    result = reputation.check_mailbox(mailbox_id)
+    audit.log_action("reputation.mailbox.check", f"mailbox:{mailbox_id}", {"ok": result["ok"]}, ip=_ip(request))
+    return result
+
+
+@protected.post("/reputation/placement/run")
+def placement_run(request: Request) -> dict:
+    result = reputation.run_placement(force=True)
+    audit.log_action("reputation.placement.run", "all", result, ip=_ip(request))
+    return result
+
+
+@protected.post("/reputation/placement/check")
+def placement_check(request: Request) -> dict:
+    return reputation.check_placement()
+
+
+@protected.post("/reputation/google/fetch")
+def google_fetch(request: Request) -> dict:
+    result = reputation.fetch_google_postmaster()
+    audit.log_action("reputation.google_fetch", "google", result, ip=_ip(request))
+    return result
+
+
 # ---------- Настройки платформы (app_settings) ----------
 # Только известные ключи; секреты (появятся на этапе 7) отдаются замаскированными
 SETTINGS = {
@@ -652,7 +725,15 @@ SETTINGS = {
     "warmup_auto": "Автопрогрев IP: раз в сутки поднимать потолки при хороших показателях (1/0)",
     "warmup_growth_pct": "…на сколько процентов поднимать потолок за сутки",
     "warmup_target_per_hour": "…потолок (писем в час), после которого IP считается прогретым",
+    "dnsbl_enabled": "Проверка IP и доменов по чёрным спискам раз в час (1/0)",
+    "placement_interval_hours": "Как часто слать проверочные письма в свои ящики, часов (0 — выключено)",
+    "gpt_client_id": "Google Postmaster Tools: OAuth client ID",
+    "gpt_client_secret": "Google Postmaster Tools: OAuth client secret",
+    "gpt_refresh_token": "Google Postmaster Tools: refresh token (доступ postmaster.readonly)",
 }
+# хранятся зашифрованными, в админку отдаются маской
+SECRET_SETTINGS = {"gpt_client_secret", "gpt_refresh_token"}
+MASK = "••••••"
 
 
 class TestMailIn(BaseModel):
@@ -665,15 +746,24 @@ class SettingsIn(BaseModel):
 
 @protected.get("/settings")
 def settings_get() -> dict:
-    return {"items": [{"key": k, "label": label, "value": get_setting(k)} for k, label in SETTINGS.items()],
+    def shown(k: str) -> str:
+        v = get_setting(k)
+        return (MASK if v else "") if k in SECRET_SETTINGS else v
+    return {"items": [{"key": k, "label": label, "value": shown(k)} for k, label in SETTINGS.items()],
             "mail_ready": system_mail.configured()}
 
 
 @protected.post("/settings")
 def settings_save(body: SettingsIn, request: Request) -> dict:
-    values = {k: v.strip()[:500] for k, v in body.values.items() if k in SETTINGS}
+    values = {k: v.strip()[:2000] for k, v in body.values.items() if k in SETTINGS}
+    for k in SECRET_SETTINGS & values.keys():
+        if values[k] == MASK:
+            del values[k]          # не меняли
+        else:
+            values[k] = encrypt_secret(values[k])
     set_settings(values)
-    audit.log_action("settings.save", "app_settings", values, ip=_ip(request))
+    audit.log_action("settings.save", "app_settings",
+                     {k: ("(изменён)" if k in SECRET_SETTINGS else v) for k, v in values.items()}, ip=_ip(request))
     return {"ok": True}
 
 

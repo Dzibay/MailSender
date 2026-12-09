@@ -3,7 +3,7 @@ import os
 import socket
 import threading
 
-from app import codes, routing, smart, stats, webhooks
+from app import codes, reputation, routing, smart, stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -37,6 +37,11 @@ SCHEDULES = {
     "refresh_mx": (600, smart.refresh_mx),
     "smart_analyze": (60, smart.analyze),
     "warmup_step": (86400, smart.warmup_step),
+    "check_dnsbl": (3600, reputation.check_dnsbl),
+    "ptr_alerts": (86400, reputation.ptr_alerts),
+    "run_placement": (3600, reputation.run_placement),
+    "check_placement": (300, reputation.check_placement),
+    "google_postmaster": (86400, reputation.fetch_google_postmaster),
 }
 
 

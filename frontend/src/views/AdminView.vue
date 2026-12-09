@@ -5,6 +5,7 @@ import DomainsTab from '../components/admin/DomainsTab.vue'
 import ExitsTab from '../components/admin/ExitsTab.vue'
 import InfraTab from '../components/admin/InfraTab.vue'
 import QueuesTab from '../components/admin/QueuesTab.vue'
+import ReputationTab from '../components/admin/ReputationTab.vue'
 import MessagesTab from '../components/admin/MessagesTab.vue'
 import StatsTab from '../components/admin/StatsTab.vue'
 import SuppressionsTab from '../components/admin/SuppressionsTab.vue'
@@ -86,7 +87,7 @@ watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immedi
 const TABS = {
   overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', domains: 'Домены', access: 'Доступы',
   messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
-  exits: 'Выходы', queues: 'Очереди', audit: 'Журнал действий', settings: 'Настройки',
+  exits: 'Выходы', queues: 'Очереди', reputation: 'Репутация', audit: 'Журнал действий', settings: 'Настройки',
 }
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 </script>
@@ -167,6 +168,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <InfraTab v-if="tab === 'infra'" />
     <ExitsTab v-if="tab === 'exits'" />
     <QueuesTab v-if="tab === 'queues'" />
+    <ReputationTab v-if="tab === 'reputation'" />
     <StatsTab v-if="tab === 'stats'" :orgs="clients.data.value || []" />
     <SuppressionsTab v-if="tab === 'suppressions'" :orgs="clients.data.value || []" />
     <WebhooksTab v-if="tab === 'webhooks'" :orgs="clients.data.value || []" />

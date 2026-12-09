@@ -469,3 +469,52 @@ INSERT INTO app_settings (key, value) VALUES
     ('warmup_growth_pct', '30'),        -- рост потолков при хороших показателях
     ('warmup_target_per_hour', '1000')  -- все потолки IP выше — IP прогрет, статус «в работе»
 ON CONFLICT (key) DO NOTHING;
+
+-- ========== Этап 6: репутация ==========
+CREATE TABLE IF NOT EXISTS dnsbl_status (
+    target       TEXT NOT NULL,                     -- IP или домен
+    kind         TEXT NOT NULL DEFAULT 'ip',        -- ip | domain
+    list         TEXT NOT NULL,                     -- zen.spamhaus.org …
+    listed       BOOLEAN NOT NULL DEFAULT FALSE,
+    response     TEXT NOT NULL DEFAULT '',          -- 127.0.0.2 / текст причины / ошибка запроса
+    listed_since TIMESTAMPTZ,
+    checked_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (target, list)
+);
+CREATE TABLE IF NOT EXISTS seed_mailboxes (
+    id              BIGSERIAL PRIMARY KEY,
+    provider        TEXT NOT NULL,                  -- google | mailru | yandex | outlook | other
+    email           TEXT NOT NULL UNIQUE,
+    imap_host       TEXT NOT NULL,
+    imap_port       INT NOT NULL DEFAULT 993,
+    username        TEXT NOT NULL DEFAULT '',
+    password_enc    TEXT NOT NULL DEFAULT '',       -- пароль приложения, Fernet
+    enabled         BOOLEAN NOT NULL DEFAULT TRUE,
+    last_check_at   TIMESTAMPTZ,
+    last_check_ok   BOOLEAN,
+    last_check_text TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE TABLE IF NOT EXISTS placement_tests (
+    id          BIGSERIAL PRIMARY KEY,
+    token       TEXT NOT NULL UNIQUE,               -- метка в теме письма
+    exit        TEXT NOT NULL,
+    mailbox_id  BIGINT REFERENCES seed_mailboxes (id) ON DELETE CASCADE,
+    message_id  TEXT NOT NULL DEFAULT '',           -- msg_… в журнале писем
+    result      TEXT NOT NULL DEFAULT 'pending',    -- pending | inbox | spam | missing | error
+    folder      TEXT NOT NULL DEFAULT '',
+    sent_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    checked_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_placement_pending ON placement_tests (sent_at) WHERE result = 'pending';
+CREATE INDEX IF NOT EXISTS idx_placement_exit ON placement_tests (exit, sent_at DESC);
+CREATE TABLE IF NOT EXISTS postmaster_stats (
+    provider   TEXT NOT NULL,                       -- google
+    domain     TEXT NOT NULL,
+    day        DATE NOT NULL,
+    data       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (provider, domain, day)
+);
+INSERT INTO app_settings (key, value) VALUES ('dnsbl_enabled','1'),('placement_interval_hours','12'),
+    ('gpt_client_id',''),('gpt_client_secret',''),('gpt_refresh_token','') ON CONFLICT (key) DO NOTHING;
