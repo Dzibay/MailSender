@@ -102,8 +102,8 @@ def _tags_meta(meta: dict) -> tuple[list[str], dict]:
 
 
 def relay(data: dict) -> dict:
-    """Письмо клиента с личным сервером пришло по SMTP на общий узел. Узел его не отправляет, а передаёт сюда:
-    заводим письмо в журнал и отдаём личному серверу, как письмо из API (повторы — задачей inject_message).
+    """SMTP принят не на узле отправки: приёмник основного сервера или общий узел для клиента с личным
+    сервером. Письмо в журнал и на узел, который реально шлёт (повторы — задачей inject_message).
     Деньги и лимит уже учтены при приёме (admit)."""
     from email.parser import BytesHeaderParser  # noqa: PLC0415
     from email.policy import default as email_policy  # noqa: PLC0415

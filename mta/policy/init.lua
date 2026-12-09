@@ -32,9 +32,25 @@ local SECRET = env('MTA_SECRET', '')
 local NODE = env('MTA_NODE_NAME', 'mta1')
 local HOSTNAME = env('MTA_HOSTNAME', 'mta1.pochtar.org')
 local SMARTHOST = env('MTA_TEST_SMARTHOST', nil)       -- задан = тестовый режим
-local TLS_CERT = env('MTA_TLS_CERT', nil)              -- пусто = самоподписанный (только для тестов)
+local function readable(path)
+  if not path or path == '' then
+    return false
+  end
+  local f = io.open(path, 'r')
+  if not f then
+    return false
+  end
+  f:close()
+  return true
+end
+
+local TLS_CERT = env('MTA_TLS_CERT', nil)              -- пусто или файла ещё нет = самоподписанный
 local TLS_KEY = env('MTA_TLS_KEY', nil)
+if not (readable(TLS_CERT) and readable(TLS_KEY)) then
+  TLS_CERT, TLS_KEY = nil, nil
+end
 local IMPLICIT_TLS = env('MTA_IMPLICIT_TLS', '0') == '1' -- порт 465: нужен образ kumomta:main (dev)
+local INGRESS = env('MTA_INGRESS', '0') == '1'          -- приём на основном сервере: письмо не шлём, отдаём backend
 local VERSION = env('MTA_VERSION_LABEL', '')
 
 if SECRET == '' then
@@ -123,9 +139,12 @@ kumo.on('init', function()
   listener.listen = '0.0.0.0:587'
   kumo.start_esmtp_listener(listener)
 
-  -- порт 25: только входящие отказы (DSN) и жалобы (ARF) на bounce.<домен> клиента, см. get_listener_domain
-  listener.listen = '0.0.0.0:25'
-  kumo.start_esmtp_listener(listener)
+  -- порт 25: только входящие отказы (DSN) и жалобы (ARF) на bounce.<домен> клиента, см. get_listener_domain.
+  -- Приёмник на основном сервере почту наружу не отправляет, отказы принимает узел отправки.
+  if not INGRESS then
+    listener.listen = '0.0.0.0:25'
+    kumo.start_esmtp_listener(listener)
+  end
 
   if IMPLICIT_TLS then
     listener.listen = '0.0.0.0:465'
@@ -477,9 +496,14 @@ kumo.on('smtp_server_message_received', function(msg, conn_meta)
   msg:set_meta('pch_id', public_id)
   msg:set_meta('pch_source', 'smtp')
 
-  -- у клиента личный сервер (и это не он) — письмо уходит к нему, см. pch_relay_connection
-  local okC, cfg = pcall(node_config)
-  if okC and (cfg.own_relay or {})[tostring(org_id)] then
+  -- Приёмник (основной сервер) и чужой личный сервер: письмо не отправляем отсюда.
+  -- Очередь pch-relay отдаёт его backend, а тот выбирает узел отправки.
+  local relay = INGRESS
+  if not relay then
+    local okC, cfg = pcall(node_config)
+    relay = okC and (cfg.own_relay or {})[tostring(org_id)]
+  end
+  if relay then
     msg:set_meta('pch_relay', '1')
     msg:set_meta('queue', RELAY_QUEUE)
     return

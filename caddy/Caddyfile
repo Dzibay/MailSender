@@ -28,3 +28,8 @@ api.{$SITE_ADDRESS} {
 www.{$SITE_ADDRESS} {
 	redir https://{$SITE_ADDRESS}{uri} permanent
 }
+
+# Сертификат для STARTTLS на smtp.<домен>. Сам SMTP слушает сервис smtp, не Caddy.
+smtp.{$SITE_ADDRESS} {
+	respond "ok" 200
+}

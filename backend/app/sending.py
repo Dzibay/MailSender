@@ -7,6 +7,7 @@ DKIM-подпись, envelope-from (bounce-домен) и выбор IP дела
 import base64
 import json
 import logging
+import random
 import re
 import secrets
 import urllib.error
@@ -241,9 +242,44 @@ def queue_inject(message_id: int, org_id: int, priority: int = 1) -> None:
 
 # ---------- Передача в KumoMTA ----------
 
+def _by_weight(nodes: list[dict], weights: dict[str, int]) -> list[dict]:
+    """Порядок попыток: сначала узлы с живыми IP, вероятность пропорциональна числу адресов."""
+    pending = list(nodes)
+    ordered = []
+    while pending:
+        total = sum(max(int(weights.get(n["name"], 0) or 0), 0) for n in pending)
+        if total <= 0:
+            ordered.extend(pending)
+            break
+        pick = random.randrange(total)
+        for i, node in enumerate(pending):
+            pick -= max(int(weights.get(node["name"], 0) or 0), 0)
+            if pick < 0:
+                ordered.append(pending.pop(i))
+                break
+    return ordered
+
+
+def _live_ip_weights(names: list[str]) -> dict[str, int]:
+    if not names:
+        return {}
+    with pool.connection() as conn:
+        rows = conn.execute(
+            """SELECT n.name, COUNT(a.id)::int AS ips
+               FROM mta_nodes n
+               LEFT JOIN ip_addresses a ON a.node_id = n.id AND a.status IN ('warmup', 'active')
+               WHERE n.name = ANY(%s)
+               GROUP BY n.name""",
+            (names,),
+        ).fetchall()
+    return {r["name"]: r["ips"] for r in rows}
+
+
 def _mta_nodes(org_id: int | None = None) -> list[dict]:
     """Узлы для передачи письма. У клиента есть личный сервер — только он, а общие узлы — запасом, если клиент
-    это разрешил (own_fallback = shared). Личные серверы других клиентов не трогаем."""
+    это разрешил (own_fallback = shared). Личные серверы других клиентов не трогаем.
+    Общие узлы с живыми IP идут первыми, вес — число таких IP: письмо принимается в одном месте,
+    а узел отправки выбирается здесь."""
     with pool.connection() as conn:
         nodes = conn.execute(
             """SELECT name, api_url, org_id, enabled FROM mta_nodes
@@ -254,6 +290,10 @@ def _mta_nodes(org_id: int | None = None) -> list[dict]:
             row = conn.execute("SELECT own_fallback FROM organizations WHERE id = %s", (org_id,)).fetchone()
             fallback = row["own_fallback"] if row else "wait"
     shared = [n for n in nodes if n["enabled"] and n["org_id"] is None]
+    weights = _live_ip_weights([n["name"] for n in shared])
+    capable = [n for n in shared if weights.get(n["name"], 0) > 0]
+    idle = [n for n in shared if weights.get(n["name"], 0) <= 0]
+    shared = _by_weight(capable, weights) + idle
     if has_own:
         own = [n for n in nodes if n["enabled"] and n["org_id"] == org_id]
         return own + (shared if fallback == "shared" else [])   # пусто — письмо ждёт, повтор позже

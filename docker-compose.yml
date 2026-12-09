@@ -69,6 +69,28 @@ services:
       backend: { condition: service_healthy }
     networks: [internal]
 
+  smtp:                       # единственный вход клиентов: 587 STARTTLS, дальше письмо уходит на узел отправки
+    image: ${KUMO_IMAGE:-ghcr.io/kumocorp/kumomta:latest}
+    restart: unless-stopped
+    logging: *default-logging
+    ports: ["587:587"]
+    env_file: .env
+    environment:
+      MTA_INGRESS: "1"
+      MTA_NODE_NAME: smtp
+      MTA_HOSTNAME: smtp.${SITE_ADDRESS}
+      POCHTAR_BACKEND_URL: http://backend:8000/api
+      MTA_TLS_CERT: /certs/certificates/acme-v02.api.letsencrypt.org-directory/smtp.${SITE_ADDRESS}/smtp.${SITE_ADDRESS}.crt
+      MTA_TLS_KEY: /certs/certificates/acme-v02.api.letsencrypt.org-directory/smtp.${SITE_ADDRESS}/smtp.${SITE_ADDRESS}.key
+    volumes:
+      - ./mta/policy:/opt/kumomta/etc/policy:ro
+      - smtp_spool:/var/spool/kumomta
+      - smtp_logs:/var/log/kumomta
+      - caddy_data:/certs:ro
+    depends_on:
+      backend: { condition: service_healthy }
+    networks: [internal]
+
   caddy:
     image: caddy:2.8-alpine
     restart: unless-stopped
@@ -93,3 +115,5 @@ volumes:
   postgres_data:
   caddy_data:
   caddy_config:
+  smtp_spool:
+  smtp_logs:
