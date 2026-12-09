@@ -67,8 +67,8 @@ def _sent_today_ext(conn) -> dict[str, int]:
     rows = conn.execute(
         """SELECT egress, COUNT(*)::int AS n FROM message_events
            WHERE occurred_at > date_trunc('day', NOW()) AND egress LIKE 'ext-%'
-             AND type IN ('delivered', 'bounced', 'deferred') GROUP BY egress""").fetchall()
-    return {r["egress"]: r["n"] for r in rows}
+             AND type IN ('delivered', 'bounced') GROUP BY egress""").fetchall()
+    return {r["egress"]: r["n"] for r in rows}   # временные отказы (повторы) лимит не тратят
 
 
 def build_node_config(conn, node: str) -> dict:
@@ -203,17 +203,28 @@ def known_exits(conn) -> set[str]:
     return names
 
 
+def owned_exits(conn) -> dict[str, int]:
+    """Выходы личных серверов (own-<org> и их IP) → клиент. Другим клиентам и общим правилам их давать нельзя."""
+    out = {own_exit(o): o for o in own_servers(conn)}
+    for r in conn.execute("""SELECT a.ip, n.org_id FROM ip_addresses a JOIN mta_nodes n ON n.id = a.node_id
+                             WHERE n.org_id IS NOT NULL""").fetchall():
+        out[ip_exit(r["ip"])] = r["org_id"]
+    return out
+
+
 def save_rule(rule_id: int | None, stream: str, provider: str, org_id: int | None, exits: list[dict],
               enabled: bool, note: str) -> dict:
     if stream not in ("*", "transactional", "bulk") or provider not in ("*", "other", *PROVIDERS):
         raise DomainError("invalid", 422)
     clean = []
     with pool.connection() as conn:
-        known = known_exits(conn)
+        known, owned = known_exits(conn), owned_exits(conn)
         for x in exits:
             name, weight = str(x.get("exit") or ""), int(x.get("weight") or 0)
             if name not in known or not 0 <= weight <= 1000:
                 raise DomainError("unknown_exit", 422)
+            if name in owned and owned[name] != org_id:
+                raise DomainError("exit_not_for_org", 422)
             if name not in {c["exit"] for c in clean}:
                 clean.append({"exit": name, "weight": weight})
         if not clean:

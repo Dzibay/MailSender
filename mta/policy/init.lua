@@ -607,7 +607,7 @@ kumo.on('requeue_message', function(msg)
   if not ok or (cfg.failover or '') == '' then
     return
   end
-  if msg:get_meta 'pch_failover' or msg:get_meta 'tenant' == cfg.failover then
+  if msg:get_meta 'pch_relay' or msg:get_meta 'pch_failover' or msg:get_meta 'tenant' == cfg.failover then
     return
   end
   if msg:num_attempts() < (cfg.failover_attempts or 3) then

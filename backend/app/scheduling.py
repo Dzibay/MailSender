@@ -92,7 +92,6 @@ def best_hours(org_id: int) -> list[dict]:
 def release_due() -> int:
     """Расписание воркера (каждые 30 с): пришло время — в очередь на передачу в MTA."""
     from app import sending  # noqa: PLC0415
-    from app.jobs import enqueue  # noqa: PLC0415
     with pool.connection() as conn, conn.transaction():
         rows = conn.execute(
             """UPDATE messages SET status = 'queued', updated_at = NOW()
@@ -104,8 +103,7 @@ def release_due() -> int:
         if r["org_status"] not in ("active", "review"):
             sending.mark_failed(r["id"], r["org_id"], "Отправка клиента приостановлена")
             continue
-        enqueue("inject_message", {"message_id": r["id"]}, org_id=r["org_id"], priority=2,
-                dedupe_key=f"inject:{r['id']}")
+        sending.queue_inject(r["id"], r["org_id"], priority=2)
     if rows:
         log.info("отложенные письма: %s в очередь", len(rows))
     return len(rows)

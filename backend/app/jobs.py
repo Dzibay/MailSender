@@ -7,12 +7,12 @@ STALE_AFTER = 300
 
 
 def enqueue(kind: str, payload: dict | None = None, *, org_id: int | None = None,
-            priority: int = 5, dedupe_key: str | None = None) -> int | None:
+            priority: int = 5, dedupe_key: str | None = None, max_attempts: int = 5) -> int | None:
     with pool.connection() as conn:
         row = conn.execute(
-            """INSERT INTO jobs (kind, payload, org_id, priority, dedupe_key) VALUES (%s, %s, %s, %s, %s)
-               ON CONFLICT DO NOTHING RETURNING id""",
-            (kind, Jsonb(payload or {}), org_id, priority, dedupe_key),
+            """INSERT INTO jobs (kind, payload, org_id, priority, dedupe_key, max_attempts)
+               VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING RETURNING id""",
+            (kind, Jsonb(payload or {}), org_id, priority, dedupe_key, max_attempts),
         ).fetchone()
     return row["id"] if row else None
 

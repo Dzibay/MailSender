@@ -224,10 +224,19 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
 
     for message_id in to_inject:
         if not inject(message_id):
-            from app.jobs import enqueue
-            enqueue("inject_message", {"message_id": message_id}, org_id=org_id, priority=1,
-                    dedupe_key=f"inject:{message_id}")
+            queue_inject(message_id, org_id)
     return results
+
+
+# Узел недоступен (или личный сервер клиента выключен, а запас не разрешён) — повторяем около 7 часов
+# (30 с, 1, 2, 4… мин, дальше каждые 30 мин), потом письмо «не отправлено».
+INJECT_ATTEMPTS = 20
+
+
+def queue_inject(message_id: int, org_id: int, priority: int = 1) -> None:
+    from app.jobs import enqueue  # noqa: PLC0415
+    enqueue("inject_message", {"message_id": message_id}, org_id=org_id, priority=priority,
+            dedupe_key=f"inject:{message_id}", max_attempts=INJECT_ATTEMPTS)
 
 
 # ---------- Передача в KumoMTA ----------

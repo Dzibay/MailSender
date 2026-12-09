@@ -112,7 +112,6 @@ def relay(data: dict) -> dict:
     import zlib  # noqa: PLC0415
 
     from app import sending  # noqa: PLC0415
-    from app.jobs import enqueue  # noqa: PLC0415
 
     public_id, org_id = data["id"], int(data["org"])
     stream = data.get("stream") or "transactional"
@@ -137,13 +136,16 @@ def relay(data: dict) -> dict:
              str(hdr.get("Subject") or "")[:500], tags, Jsonb(metadata), len(raw))).fetchone()
         if row:
             stats.bump(conn, org_id, stream, "accepted")
-        else:   # запись Reception с общего узла успела завести письмо раньше
-            row = conn.execute("SELECT id FROM messages WHERE public_id = %s", (public_id,)).fetchone()
+        else:
+            # запись Reception с общего узла успела завести письмо раньше — оно ещё не передано личному серверу
+            # (mta_node пуст), значит отметка «передано» от той записи не настоящая
+            row = conn.execute("""UPDATE messages SET injected_at = NULL WHERE public_id = %s AND mta_node = ''
+                                  RETURNING id""", (public_id,)).fetchone() \
+                or conn.execute("SELECT id FROM messages WHERE public_id = %s", (public_id,)).fetchone()
         conn.execute("INSERT INTO message_bodies (message_id, raw) VALUES (%s, %s) ON CONFLICT (message_id) DO NOTHING",
                      (row["id"], zlib.compress(raw)))
     if not sending.inject(row["id"]):
-        enqueue("inject_message", {"message_id": row["id"]}, org_id=org_id, priority=1,
-                dedupe_key=f"inject:{row['id']}")
+        sending.queue_inject(row["id"], org_id)
     return {"ok": True}
 
 
@@ -194,11 +196,13 @@ def _create_smtp_message(conn, record: dict, public_id: str) -> dict | None:
     msg = conn.execute(
         f"""INSERT INTO messages (public_id, org_id, stream, source, smtp_credential_id, from_email, from_domain,
                   to_email, to_domain, subject, tags, metadata, mta_id, size_bytes, injected_at)
-           VALUES (%s, %s, %s, 'smtp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+           VALUES (%s, %s, %s, 'smtp', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                   CASE WHEN %s THEN NULL ELSE NOW() END)
            ON CONFLICT (public_id) DO NOTHING RETURNING {_MSG_COLS}""",
         (public_id, org_id, stream, int(cred) if str(cred).isdigit() else None,
          from_email, from_email.rsplit("@", 1)[-1].lower(), recipient, recipient.rsplit("@", 1)[-1].lower(),
-         _header(record, "Subject")[:500], tags, Jsonb(metadata), record.get("id") or "", record.get("size") or 0),
+         _header(record, "Subject")[:500], tags, Jsonb(metadata), record.get("id") or "", record.get("size") or 0,
+         bool(meta.get("pch_relay"))),   # письмо для личного сервера: передаст его relay(), а не этот узел
     ).fetchone()
     if msg:
         stats.bump(conn, org_id, stream, "accepted", _ts(record))

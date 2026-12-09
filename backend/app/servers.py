@@ -502,6 +502,8 @@ def set_failover(exit_name: str) -> None:
         with pool.connection() as conn:
             if exit_name not in routing.known_exits(conn):
                 raise DomainError("unknown_exit", 422)
+            if exit_name in routing.owned_exits(conn):   # запасной выход общий для всех — не личный сервер
+                raise DomainError("exit_not_for_org", 422)
     set_settings({"failover_exit": exit_name})
 
 
