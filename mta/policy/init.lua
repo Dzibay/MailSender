@@ -322,16 +322,39 @@ local function is_blocked(cfg, exit_name, provider)
   return b ~= nil and (b[provider] or b['*']) and true or false
 end
 
+-- Конфиг из kumo.memoize — это MemoizedTable (userdata): индекс, pairs, ipairs и длина работают,
+-- а встроенный next() и проверка type() == 'table' — нет (next ждёт настоящую таблицу).
+local function is_map(v)
+  if type(v) == 'table' then
+    return true
+  end
+  if type(v) ~= 'userdata' then
+    return false
+  end
+  local ok = pcall(pairs, v)
+  return ok
+end
+
+local function map_nonempty(v)
+  if not is_map(v) then
+    return false
+  end
+  for _ in pairs(v) do
+    return true
+  end
+  return false
+end
+
 -- Запасной выход: backend присылает failover_of[выход] (основные пулы и их IP → запасной пул своего потока,
 -- стартовые, запасные и личные — без запасного) и failover_streams[поток] для остальных выходов.
 -- Старый backend присылал одну строку failover — она остаётся последним вариантом.
 local function failover_for(cfg, exit_name, stream)
   local map = cfg.failover_of
-  if type(map) == 'table' and exit_name and map[exit_name] ~= nil then
+  if is_map(map) and exit_name and map[exit_name] ~= nil then
     return map[exit_name]
   end
   local by_stream = cfg.failover_streams
-  if type(by_stream) == 'table' and stream and by_stream[stream] ~= nil then
+  if is_map(by_stream) and stream and by_stream[stream] ~= nil then
     return by_stream[stream]
   end
   return cfg.failover or ''
@@ -513,7 +536,7 @@ kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
   end
   local ext = exts[pool_name]
   local egress_pool = pool_name
-  if not ext and next(cfg.blocks or {}) ~= nil then
+  if not ext and map_nonempty(cfg.blocks) then
     -- есть блоки: пул «выход@провайдер» — из него get_egress_pool уберёт снятые IP
     egress_pool = pool_name .. '@' .. provider
   end
