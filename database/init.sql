@@ -377,3 +377,55 @@ CREATE INDEX IF NOT EXISTS idx_org_invites_org ON org_invites (org_id) WHERE acc
 -- Системные письма (коды, приглашения) уходят через нашу же организацию и её подтверждённый домен
 INSERT INTO app_settings (key, value) VALUES ('system_org_id', ''), ('system_from_email', ''), ('admin_email', '')
 ON CONFLICT (key) DO NOTHING;
+
+-- ---------- Этап 4: выходы, маршруты, прогрев ----------
+-- Выход = пул KumoMTA: поток (transactional, bulk, clients), отдельный IP (ip-1-2-3-4) или внешний сервис (ext-<имя>)
+CREATE TABLE IF NOT EXISTS external_routes (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,            -- unisender → выход ext-unisender
+    title           TEXT NOT NULL DEFAULT '',
+    host            TEXT NOT NULL,
+    port            INT NOT NULL DEFAULT 587,        -- STARTTLS
+    username        TEXT NOT NULL DEFAULT '',
+    password_enc    TEXT NOT NULL DEFAULT '',        -- token_crypto
+    daily_limit     INT NOT NULL DEFAULT 0,          -- 0 = без лимита
+    priority        INT NOT NULL DEFAULT 100,
+    enabled         BOOLEAN NOT NULL DEFAULT FALSE,
+    last_check_at   TIMESTAMPTZ,
+    last_check_ok   BOOLEAN,
+    last_check_text TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Правила: поток × провайдер × клиент → выходы с весами. Подходит самое точное правило.
+CREATE TABLE IF NOT EXISTS routing_rules (
+    id         BIGSERIAL PRIMARY KEY,
+    stream     TEXT NOT NULL DEFAULT '*',             -- transactional | bulk | *
+    provider   TEXT NOT NULL DEFAULT '*',             -- google | mailru | yandex | outlook | other | *
+    org_id     BIGINT REFERENCES organizations (id) ON DELETE CASCADE,  -- NULL = все клиенты
+    exits      JSONB NOT NULL DEFAULT '[]',           -- [{"exit": "ip-1-2-3-4", "weight": 70}, ...]
+    enabled    BOOLEAN NOT NULL DEFAULT TRUE,
+    note       TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Потолки прогрева, писем в час с одного IP на провайдера. ip_id NULL — для всех IP в статусе «прогрев»
+CREATE TABLE IF NOT EXISTS warmup_limits (
+    id           BIGSERIAL PRIMARY KEY,
+    ip_id        BIGINT REFERENCES ip_addresses (id) ON DELETE CASCADE,
+    provider     TEXT NOT NULL,                      -- default | google | mailru | yandex | outlook
+    max_per_hour INT NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_warmup_limits ON warmup_limits (COALESCE(ip_id, 0), provider);
+INSERT INTO warmup_limits (ip_id, provider, max_per_hour) VALUES
+    (NULL, 'default', 200), (NULL, 'google', 60), (NULL, 'mailru', 100), (NULL, 'yandex', 100), (NULL, 'outlook', 30)
+ON CONFLICT DO NOTHING;
+
+CREATE INDEX IF NOT EXISTS idx_message_events_egress ON message_events (occurred_at, egress) WHERE egress <> '';
+
+-- Пороги автопаузы (используются автоматикой этапов 5 и 7)
+INSERT INTO app_settings (key, value) VALUES
+    ('autopause_ip_bounce_pct', '10'), ('autopause_ip_min_sent', '50'),
+    ('autopause_org_bounce_pct', '5'), ('autopause_org_complaint_pct', '0.3'), ('autopause_org_min_sent', '200')
+ON CONFLICT (key) DO NOTHING;

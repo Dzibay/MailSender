@@ -41,6 +41,12 @@ export const ERRORS = {
   invite_invalid: 'Приглашение не найдено или устарело.',
   invite_other_email: 'Приглашение выслано на другую почту. Войдите под ней.',
   last_owner: 'Нельзя убрать последнего владельца.',
+  node_unreachable: 'Почтовый узел не отвечает.',
+  mta_error: 'Почтовый узел отклонил команду.',
+  no_nodes: 'Нет включённых почтовых узлов.',
+  unknown_exit: 'Такого выхода нет.',
+  exit_enabled: 'Сначала выключите выход: в его очереди могут быть письма.',
+  already_exists: 'Такое имя уже занято.',
 }
 
 export class ApiError extends Error {

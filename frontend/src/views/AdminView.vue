@@ -2,7 +2,9 @@
 import { reactive, ref, watch } from 'vue'
 import AccessTab from '../components/admin/AccessTab.vue'
 import DomainsTab from '../components/admin/DomainsTab.vue'
+import ExitsTab from '../components/admin/ExitsTab.vue'
 import InfraTab from '../components/admin/InfraTab.vue'
+import QueuesTab from '../components/admin/QueuesTab.vue'
 import MessagesTab from '../components/admin/MessagesTab.vue'
 import StatsTab from '../components/admin/StatsTab.vue'
 import SuppressionsTab from '../components/admin/SuppressionsTab.vue'
@@ -64,6 +66,11 @@ async function createClient() {
 async function setStatus(org, status) {
   if (await action.run(() => adminApi.setClientStatus(org.id, status))) clients.run()
 }
+async function editLimit(org) {
+  const v = prompt(`Лимит писем в сутки для «${org.name}» (0 — без лимита):`, org.daily_limit)
+  if (v === null || !/^\d+$/.test(v.trim())) return
+  if (await action.run(() => adminApi.setClientLimit(org.id, Number(v)))) clients.run()
+}
 async function telegramTest() {
   const res = await action.run(() => adminApi.telegramTest())
   if (res) notice.value = res.ok ? 'Сообщение отправлено.' : 'Не дошло: проверьте токен, релей и получателей.'
@@ -79,7 +86,7 @@ watch([isAdmin, tab], () => isAdmin.value && loaders[tab.value]?.run(), { immedi
 const TABS = {
   overview: 'Обзор', stats: 'Статистика', clients: 'Клиенты', domains: 'Домены', access: 'Доступы',
   messages: 'Письма', suppressions: 'Подавления', webhooks: 'Вебхуки', infra: 'Серверы и IP',
-  audit: 'Журнал действий', settings: 'Настройки',
+  exits: 'Выходы', queues: 'Очереди', audit: 'Журнал действий', settings: 'Настройки',
 }
 const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
 </script>
@@ -148,6 +155,7 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
           <td>
             <button v-if="c.status !== 'active'" class="link" @click="setStatus(c, 'active')">Включить</button>
             <button v-if="c.status === 'active'" class="link" @click="setStatus(c, 'paused')">Пауза</button>
+            <button class="link" @click="editLimit(c)">Лимит</button>
           </td>
         </tr>
       </table>
@@ -157,6 +165,8 @@ const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
     <AccessTab v-if="tab === 'access'" :orgs="clients.data.value || []" />
     <MessagesTab v-if="tab === 'messages'" :orgs="clients.data.value || []" />
     <InfraTab v-if="tab === 'infra'" />
+    <ExitsTab v-if="tab === 'exits'" />
+    <QueuesTab v-if="tab === 'queues'" />
     <StatsTab v-if="tab === 'stats'" :orgs="clients.data.value || []" />
     <SuppressionsTab v-if="tab === 'suppressions'" :orgs="clients.data.value || []" />
     <WebhooksTab v-if="tab === 'webhooks'" :orgs="clients.data.value || []" />

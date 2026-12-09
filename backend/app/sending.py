@@ -44,7 +44,7 @@ def _clean_header(value: str) -> str:
 
 def build_mime(*, public_id: str, org_id: int, stream: str, from_email: str, from_name: str,
                to_email: str, to_name: str, subject: str, html: str, text: str, reply_to: str,
-               headers: dict[str, str], unsubscribe_url: str) -> bytes:
+               headers: dict[str, str], unsubscribe_url: str, exit_name: str = "") -> bytes:
     msg = EmailMessage()
     msg["From"] = formataddr((_clean_header(from_name), from_email)) if from_name else from_email
     msg["To"] = formataddr((_clean_header(to_name), to_email)) if to_name else to_email
@@ -62,6 +62,8 @@ def build_mime(*, public_id: str, org_id: int, stream: str, from_email: str, fro
     msg["X-Pochtar-Id"] = public_id
     msg["X-Pochtar-Org"] = str(org_id)
     msg["X-Pochtar-Stream"] = stream
+    if exit_name:
+        msg["X-Pochtar-Exit"] = exit_name   # тест выхода из админки: KumoMTA шлёт строго через него
     if text:
         msg.set_content(text)
         if html:
@@ -93,7 +95,8 @@ def _check_limits(conn, org_id: int, count: int) -> None:
         raise DomainError("daily_limit", 429)
 
 
-def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str = "api") -> list[dict]:
+def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str = "api",
+                 exit_name: str = "") -> list[dict]:
     """auth — результат verify_api_key (или собранный админкой для тестового письма).
     data — проверенное pydantic-тело (dict). Возвращает [{id, to, status}] по получателям."""
     org_id = auth["org_id"]
@@ -149,7 +152,7 @@ def send_message(auth: dict, data: dict, idempotency_key: str = "", source: str 
                              from_name=data["from"].get("name") or "", to_email=to_email,
                              to_name=rcpt.get("name") or "", subject=data["subject"], html=data.get("html") or "",
                              text=data.get("text") or "", reply_to=data.get("reply_to") or "", headers=headers,
-                             unsubscribe_url=unsub)
+                             unsubscribe_url=unsub, exit_name=exit_name)
             if len(raw) > MAX_SIZE:
                 raise DomainError("too_large", 413)
             row = conn.execute(

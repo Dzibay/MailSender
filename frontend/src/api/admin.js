@@ -44,6 +44,26 @@ export const adminApi = {
   saveNode: (payload) => post('/api/admin/infra/nodes', payload),
   setNodeEnabled: (id, value) => post(`/api/admin/infra/nodes/${id}/enabled`, { value }),
   saveIp: (payload) => post('/api/admin/infra/ips', payload),
+  setIpStatus: (id, status) => post(`/api/admin/infra/ips/${id}/status`, { status }),
+  checkPtr: (id) => post(`/api/admin/infra/ips/${id}/check-ptr`),
+  externals: () => request('/api/admin/infra/external'),
+  saveExternal: (id, payload) => post(id ? `/api/admin/infra/external/${id}` : '/api/admin/infra/external', payload),
+  setExternalEnabled: (id, value) => post(`/api/admin/infra/external/${id}/enabled`, { value }),
+  checkExternal: (id) => post(`/api/admin/infra/external/${id}/check`),
+  deleteExternal: (id) => request(`/api/admin/infra/external/${id}`, { method: 'DELETE' }),
+  setWarmupLimit: (ipId, provider, maxPerHour) =>
+    post('/api/admin/infra/warmup-limits', { ip_id: ipId, provider, max_per_hour: maxPerHour }),
+
+  // выходы, правила маршрутизации, очереди KumoMTA
+  exits: () => request('/api/admin/exits'),
+  saveRule: (id, payload) => post(id ? `/api/admin/routing/rules/${id}` : '/api/admin/routing/rules', payload),
+  deleteRule: (id) => request(`/api/admin/routing/rules/${id}`, { method: 'DELETE' }),
+  testExit: (exit, domainId, to) => post('/api/admin/exits/test', { exit, domain_id: domainId, to }),
+  queues: () => request('/api/admin/queues'),
+  suspendQueue: (payload) => post('/api/admin/queues/suspend', payload),
+  resumeQueue: (nodeId, id) => post('/api/admin/queues/resume', { node_id: nodeId, id }),
+  bounceQueue: (payload) => post('/api/admin/queues/bounce', payload),
+  setClientLimit: (id, dailyLimit) => post(`/api/admin/clients/${id}/limit`, { daily_limit: dailyLimit }),
 
   // статистика, подавления, вебхуки
   stats: (filters) => request(`/api/admin/stats${qs(filters)}`),

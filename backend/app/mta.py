@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 
 from psycopg.types.json import Jsonb
 
-from app import bounces, credentials, domains, stats, suppressions, webhooks
+from app import bounces, credentials, domains, routing, stats, suppressions, webhooks
 from app.db import pool
 
 log = logging.getLogger("app.mta")
@@ -46,24 +46,12 @@ def dkim(domain: str) -> dict:
 
 
 def node_config(node: str, version: str = "") -> dict:
-    """Пулы и IP узла. KumoMTA перечитывает это раз в минуту (kumo.memoize)."""
+    """Пулы, IP, внешние выходы, правила маршрутизации и потолки прогрева узла.
+    KumoMTA перечитывает это раз в минуту (kumo.memoize) — изменения из админки применяются без перезапуска."""
     with pool.connection() as conn:
         conn.execute("UPDATE mta_nodes SET last_seen_at = NOW(), version = COALESCE(NULLIF(%s, ''), version) "
                      "WHERE name = %s", (version[:100], node))
-        rows = conn.execute(
-            """SELECT a.ip, a.ptr_name, a.weight, a.status, p.name AS pool
-               FROM ip_addresses a JOIN mta_nodes n ON n.id = a.node_id
-               LEFT JOIN ip_pools p ON p.id = a.pool_id
-               WHERE n.name = %s AND a.status IN ('warmup', 'active') AND p.name IS NOT NULL
-               ORDER BY a.id""",
-            (node,),
-        ).fetchall()
-    sources, pools = {}, {}
-    for r in rows:
-        name = "ip-" + r["ip"].replace(".", "-").replace(":", "-")
-        sources[name] = {"source_address": r["ip"], "ehlo_domain": r["ptr_name"]}
-        pools.setdefault(r["pool"], []).append({"name": name, "weight": max(r["weight"], 1)})
-    return {"sources": sources, "pools": pools}
+        return routing.build_node_config(conn, node)
 
 
 def _ts(record: dict) -> datetime:

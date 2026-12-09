@@ -3,7 +3,7 @@ import os
 import socket
 import threading
 
-from app import codes, stats, webhooks
+from app import codes, routing, stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -33,6 +33,7 @@ SCHEDULES = {
     "check_spikes": (300, stats.check_spikes),
     "purge_old": (86400, stats.purge_old),
     "purge_codes": (86400, codes.purge_old),
+    "check_ptr": (86400, routing.check_all_ptr),
 }
 
 

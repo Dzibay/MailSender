@@ -7,7 +7,9 @@
   • HTTP-приём (inject) на 8000 — только для нашего backend, Basic-auth pochtar:<MTA_SECRET>.
   • Для каждого письма: домен From должен быть проверенным доменом клиента →
     envelope-from = bounce@bounce.<домен> → DKIM-подпись ключом клиента → поток = tenant.
-  • Поток (transactional / bulk) → пул IP; пулы и IP берутся из backend (GET /api/mta/config, раз в минуту).
+  • Выход письма (пул потока, отдельный IP или внешний сервис) — по правилам маршрутизации из админки:
+    поток × провайдер получателя × клиент → выходы с весами. Пулы, IP, правила и потолки прогрева
+    берутся из backend (GET /api/mta/config, раз в минуту) — правки в админке применяются без перезапуска.
   • Все события (принято, доставлено, отложено, отказ) пачками уходят в backend: POST /api/mta/events.
   • Тестовый режим (MTA_TEST_SMARTHOST=mailpit:1025): всё уходит в Mailpit, IP не привязываются.
 
@@ -40,7 +42,7 @@ if SECRET == '' then
 end
 
 -- Служебные заголовки, которые клиент не может подставить сам
-local INTERNAL_HEADERS = { 'X-Pochtar-Id', 'X-Pochtar-Org', 'X-Pochtar-Stream' }
+local INTERNAL_HEADERS = { 'X-Pochtar-Id', 'X-Pochtar-Org', 'X-Pochtar-Stream', 'X-Pochtar-Exit' }
 local DKIM_HEADERS = {
   'From', 'To', 'Cc', 'Subject', 'Date', 'Message-ID', 'Reply-To',
   'MIME-Version', 'Content-Type', 'List-Unsubscribe', 'List-Unsubscribe-Post', 'Feedback-ID',
@@ -248,9 +250,53 @@ kumo.on('smtp_server_rcpt_to', function(recipient, conn_meta)
   end
 end)
 
+-- ---------- Выбор выхода ----------
+
+local function pick_weighted(exits)
+  local total = 0
+  for _, e in ipairs(exits) do
+    total = total + e.weight
+  end
+  if total <= 0 then
+    return nil
+  end
+  local r = math.random() * total
+  for _, e in ipairs(exits) do
+    r = r - e.weight
+    if r <= 0 then
+      return e.name
+    end
+  end
+  return exits[#exits].name
+end
+
+-- Правила уже отсортированы backend'ом (самые точные первыми) и содержат только рабочие выходы.
+-- Ни одно не подошло — письмо идёт в пул своего потока.
+local function choose_exit(stream, rcpt_domain, org_id, forced)
+  local ok, cfg = pcall(node_config)
+  if not ok then
+    return stream
+  end
+  if forced and forced ~= '' and (cfg.pools or {})[forced] then
+    return forced
+  end
+  local provider = (cfg.domain_providers or {})[string.lower(rcpt_domain or '')] or 'other'
+  local org = tonumber(org_id) or 0
+  for _, r in ipairs(cfg.routes or {}) do
+    if (r.stream == '*' or r.stream == stream) and (r.provider == '*' or r.provider == provider)
+      and (r.org == 0 or r.org == org) then
+      local name = pick_weighted(r.exits or {})
+      if name then
+        return name
+      end
+    end
+  end
+  return stream
+end
+
 -- ---------- Общая обработка письма ----------
 
-local function prepare(msg, org_id, stream)
+local function prepare(msg, org_id, stream, forced_exit)
   local from = msg:from_header()
   if not from then
     kumo.reject(550, '5.6.0 From header is required')
@@ -269,7 +315,9 @@ local function prepare(msg, org_id, stream)
   msg:set_sender('bounce@' .. info.bounce_host)
   msg:set_meta('pch_org', tostring(org_id))
   msg:set_meta('pch_stream', stream)
-  msg:set_meta('tenant', stream)      -- tenant → пул IP (get_queue_config)
+  local exit = choose_exit(stream, msg:recipient().domain, org_id, forced_exit)
+  msg:set_meta('pch_exit', exit)
+  msg:set_meta('tenant', exit)        -- tenant → выход (get_queue_config)
 
   -- для отчётов о жалобах: Gmail Postmaster (Feedback-ID) и Mail.ru Postmaster (X-Postmaster-Msgtype)
   msg:remove_all_named_headers 'Feedback-ID'
@@ -330,22 +378,36 @@ kumo.on('http_message_generated', function(msg)
   end
   msg:remove_all_named_headers 'X-Pochtar-Org'
   msg:remove_all_named_headers 'X-Pochtar-Stream'
+  local forced = msg:get_first_named_header_value 'X-Pochtar-Exit'
+  msg:remove_all_named_headers 'X-Pochtar-Exit'
   msg:set_meta('pch_id', msg:get_first_named_header_value 'X-Pochtar-Id' or '')
   msg:set_meta('pch_source', 'api')
-  prepare(msg, org_id, stream)
+  prepare(msg, org_id, stream, forced)
 end)
 
--- ---------- Маршрутизация: поток → пул IP ----------
+-- ---------- Маршрутизация: выход → пул IP / внешний сервис ----------
+
+local function externals()
+  local ok, cfg = pcall(node_config)
+  return ok and cfg.externals or {}
+end
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
+  local pool_name = tenant or 'transactional'
+  local ext = externals()[pool_name]
+  if string.sub(pool_name, 1, 4) == 'ext-' and not ext then
+    pool_name = 'transactional'   -- внешний выход удалён — оставшиеся письма уходят с наших IP
+  end
   local params = {
-    egress_pool = tenant or 'transactional',
+    egress_pool = pool_name,
     max_age = '3 days',
     retry_interval = '5 minutes',
     max_retry_interval = '4 hours',
   }
   if SMARTHOST then
     params.protocol = { smtp = { mx_list = { SMARTHOST } } }
+  elseif ext then
+    params.protocol = { smtp = { mx_list = { ext.host } } }   -- внешний релей вместо MX получателя
   end
   return kumo.make_queue_config(params)
 end)
@@ -365,18 +427,53 @@ kumo.on('get_egress_source', function(name)
     error('неизвестный выход ' .. name)
   end
   local params = { name = name, ehlo_domain = src.ehlo_domain ~= '' and src.ehlo_domain or HOSTNAME }
-  if not SMARTHOST then
+  if not SMARTHOST and src.source_address ~= '' then
     params.source_address = src.source_address
   end
   return kumo.make_egress_source(params)
 end)
 
--- Ограничения скорости по провайдерам (прогрев): стандартные правила KumoMTA + наш shaping.toml
+-- Провайдер по имени MX (site_name — список MX через «|» в скобках или одно имя)
+local function mx_provider(cfg, site_name)
+  local site = string.lower(site_name or '')
+  for _, m in ipairs(cfg.mx_providers or {}) do
+    if string.find(site, m.suffix, 1, true) then
+      return m.provider
+    end
+  end
+  return 'default'
+end
+
+-- Скорости: стандартные правила KumoMTA + наш shaping.toml, поверх — потолки прогрева из админки
+-- и настройки внешних релеев. Путь перечитывается раз в минуту (Ttl), правки применяются сами.
 local shaping_config = shaping:setup { '/opt/kumomta/etc/policy/shaping.toml' }
 kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
   if SMARTHOST then
     -- тест: Mailpit без TLS, а стандартные правила требуют TLS для gmail/yandex
     return kumo.make_egress_path { enable_tls = 'Disabled' }
   end
-  return shaping_config(domain, egress_source, site_name)
+  local params = shaping_config(domain, egress_source, site_name, true)
+  local ok, cfg = pcall(node_config)
+  if ok then
+    local ext = (cfg.externals or {})[egress_source]
+    if ext then
+      params.smtp_port = ext.port
+      params.enable_tls = 'Required'
+      if ext.username ~= '' then
+        params.smtp_auth_plain_username = ext.username
+        params.smtp_auth_plain_password = { key_data = ext.password }
+      end
+    else
+      local lim = (cfg.limits or {})[egress_source]
+      if lim then
+        local rate = lim[mx_provider(cfg, site_name)] or lim.default
+        if rate then
+          params.max_message_rate = string.format('%d/h', rate)
+        end
+      end
+    end
+  end
+  params.refresh_strategy = 'Ttl'
+  params.refresh_interval = '1 minute'
+  return kumo.make_egress_path(params)
 end)

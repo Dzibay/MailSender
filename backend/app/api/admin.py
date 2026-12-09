@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, sending, stats, suppressions, system_mail, webhooks
+from app import accounts, audit, credentials, domains, routing, sending, stats, suppressions, system_mail, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -245,7 +245,10 @@ def infra() -> dict:
                       n.name AS node, p.name AS pool
                FROM ip_addresses a LEFT JOIN mta_nodes n ON n.id = a.node_id LEFT JOIN ip_pools p ON p.id = a.pool_id
                ORDER BY a.id""").fetchall()
-    return {"nodes": nodes, "pools": pools, "ips": ips}
+        limits = conn.execute("SELECT ip_id, provider, max_per_hour FROM warmup_limits ORDER BY ip_id NULLS FIRST, "
+                              "provider").fetchall()
+    return {"nodes": nodes, "pools": pools, "ips": ips, "limits": limits, "external": routing.list_external(),
+            "providers": ["default", *routing.PROVIDERS]}
 
 
 @protected.post("/infra/nodes")
@@ -392,6 +395,215 @@ def webhook_secret(webhook_id: int, request: Request) -> dict:
     return {"secret": webhooks.reveal_secret(webhook_id, None)}
 
 
+# ---------- Этап 4: выходы, маршруты, прогрев, очереди ----------
+
+class LimitIn(BaseModel):
+    daily_limit: int = Field(ge=0, le=10_000_000)
+
+
+class IpStatusIn(BaseModel):
+    status: str = Field(pattern="^(warmup|active|paused|retired)$")
+
+
+class ExternalIn(BaseModel):
+    name: str = Field(default="", pattern=r"^[a-z0-9-]{0,30}$")
+    title: str = Field(default="", max_length=100)
+    host: str = Field(min_length=3, max_length=253, pattern=r"^[A-Za-z0-9.-]+$")
+    port: int = Field(default=587, ge=1, le=65535)
+    username: str = Field(default="", max_length=200)
+    password: str = Field(default="", max_length=500)
+    daily_limit: int = Field(default=0, ge=0, le=10_000_000)
+    priority: int = Field(default=100, ge=0, le=1000)
+
+
+class RuleIn(BaseModel):
+    stream: str = "*"
+    provider: str = "*"
+    org_id: int | None = None
+    exits: list[dict] = Field(min_length=1, max_length=20)
+    enabled: bool = True
+    note: str = Field(default="", max_length=300)
+
+
+class WarmupLimitIn(BaseModel):
+    ip_id: int | None = None
+    provider: str
+    max_per_hour: int | None = Field(default=None, ge=1, le=1_000_000)
+
+
+class ExitTestIn(BaseModel):
+    exit: str = Field(min_length=2, max_length=80)
+    domain_id: int
+    to: EmailStr
+
+
+class QueueActionIn(BaseModel):
+    node_id: int | None = None
+    provider: str = ""
+    domain: str = Field(default="", max_length=253)
+    tenant: str = Field(default="", max_length=80)
+    minutes: int = Field(default=60, ge=1, le=10080)
+    reason: str = Field(default="", max_length=200)
+
+
+class ResumeIn(BaseModel):
+    node_id: int
+    id: str = Field(min_length=1, max_length=100)
+
+
+@protected.post("/clients/{org_id}/limit")
+def client_limit(org_id: int, body: LimitIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        if conn.execute("UPDATE organizations SET daily_limit = %s WHERE id = %s",
+                        (body.daily_limit, org_id)).rowcount == 0:
+            raise DomainError("not_found", 404)
+    audit.log_action("client.limit", f"org:{org_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/infra/ips/{ip_id}/status")
+def ip_status(ip_id: int, body: IpStatusIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        if conn.execute(
+                """UPDATE ip_addresses SET status = %s,
+                       warmup_started_at = CASE WHEN %s = 'warmup' THEN COALESCE(warmup_started_at, CURRENT_DATE)
+                                                ELSE warmup_started_at END WHERE id = %s""",
+                (body.status, body.status, ip_id)).rowcount == 0:
+            raise DomainError("not_found", 404)
+    audit.log_action("infra.ip.status", f"ip:{ip_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/infra/ips/{ip_id}/check-ptr")
+def ip_check_ptr(ip_id: int, request: Request) -> dict:
+    result = routing.check_ptr(ip_id)
+    audit.log_action("infra.ip.check_ptr", f"ip:{ip_id}", {"ok": result["ok"]}, ip=_ip(request))
+    return result
+
+
+@protected.get("/infra/external")
+def external_list() -> list[dict]:
+    return routing.list_external()
+
+
+@protected.post("/infra/external")
+def external_create(body: ExternalIn, request: Request) -> dict:
+    if not body.name:
+        raise DomainError("invalid", 422)
+    result = routing.save_external(None, body.model_dump())
+    audit.log_action("infra.ext.create", f"ext:{body.name}", body.model_dump(exclude={"password"}), ip=_ip(request))
+    return result
+
+
+@protected.post("/infra/external/{route_id}")
+def external_update(route_id: int, body: ExternalIn, request: Request) -> dict:
+    result = routing.save_external(route_id, body.model_dump())
+    audit.log_action("infra.ext.update", f"ext:{route_id}",
+                     {**body.model_dump(exclude={"password", "name"}), "password_changed": bool(body.password)},
+                     ip=_ip(request))
+    return result
+
+
+@protected.post("/infra/external/{route_id}/enabled")
+def external_enabled(route_id: int, body: FlagIn, request: Request) -> dict:
+    routing.set_external_enabled(route_id, body.value)
+    audit.log_action("infra.ext.enabled", f"ext:{route_id}", {"value": body.value}, ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/infra/external/{route_id}/check")
+def external_check(route_id: int, request: Request) -> dict:
+    result = routing.check_external(route_id)
+    audit.log_action("infra.ext.check", f"ext:{route_id}", {"ok": result["ok"]}, ip=_ip(request))
+    return result
+
+
+@protected.delete("/infra/external/{route_id}")
+def external_delete(route_id: int, request: Request) -> dict:
+    routing.delete_external(route_id)
+    audit.log_action("infra.ext.delete", f"ext:{route_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/infra/warmup-limits")
+def warmup_limit(body: WarmupLimitIn, request: Request) -> dict:
+    routing.set_warmup_limit(body.ip_id, body.provider, body.max_per_hour)
+    audit.log_action("infra.warmup_limit", f"ip:{body.ip_id or 'all'}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.get("/exits")
+def exits() -> dict:
+    return routing.exits_overview()
+
+
+@protected.post("/routing/rules")
+def rule_create(body: RuleIn, request: Request) -> dict:
+    result = routing.save_rule(None, body.stream, body.provider, body.org_id, body.exits, body.enabled, body.note)
+    audit.log_action("routing.rule.create", f"rule:{result['id']}", body.model_dump(), ip=_ip(request))
+    return result
+
+
+@protected.post("/routing/rules/{rule_id}")
+def rule_update(rule_id: int, body: RuleIn, request: Request) -> dict:
+    result = routing.save_rule(rule_id, body.stream, body.provider, body.org_id, body.exits, body.enabled, body.note)
+    audit.log_action("routing.rule.update", f"rule:{rule_id}", body.model_dump(), ip=_ip(request))
+    return result
+
+
+@protected.delete("/routing/rules/{rule_id}")
+def rule_delete(rule_id: int, request: Request) -> dict:
+    routing.delete_rule(rule_id)
+    audit.log_action("routing.rule.delete", f"rule:{rule_id}", ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/exits/test")
+def exit_test(body: ExitTestIn, request: Request) -> dict:
+    """Тестовое письмо строго через выбранный выход. Результат — в «Письмах» (статус и ответ сервера)."""
+    with pool.connection() as conn:
+        if body.exit not in routing.known_exits(conn):
+            raise DomainError("unknown_exit", 422)
+    d = domains.get_domain(body.domain_id)
+    auth = {"org_id": d["org_id"], "stream": "transactional", "allowed_domains": []}
+    payload = {
+        "stream": "transactional", "from": {"email": f"no-reply@{d['domain']}", "name": d["org_name"]},
+        "to": [{"email": body.to, "name": ""}], "subject": f"Проверка выхода {body.exit} — Почтарь",
+        "text": f"Тестовое письмо через выход {body.exit}.",
+        "html": f"<p>Тестовое письмо через выход <b>{body.exit}</b>.</p>",
+        "tags": ["test", "exit-test"], "metadata": {"exit": body.exit},
+    }
+    result = sending.send_message(auth, payload, source="test", exit_name=body.exit)
+    audit.log_action("exit.test", body.exit, {"to": body.to, "message": result[0].get("id")}, ip=_ip(request))
+    return result[0]
+
+
+@protected.get("/queues")
+def queue_list() -> list[dict]:
+    return routing.queues()
+
+
+@protected.post("/queues/suspend")
+def queue_suspend(body: QueueActionIn, request: Request) -> dict:
+    result = routing.suspend(body.node_id, body.provider, body.domain, body.tenant, body.minutes, body.reason)
+    audit.log_action("queue.suspend", body.provider or body.domain or body.tenant, body.model_dump(), ip=_ip(request))
+    return result
+
+
+@protected.post("/queues/resume")
+def queue_resume(body: ResumeIn, request: Request) -> dict:
+    routing.resume(body.node_id, body.id)
+    audit.log_action("queue.resume", f"node:{body.node_id}", body.model_dump(), ip=_ip(request))
+    return {"ok": True}
+
+
+@protected.post("/queues/bounce")
+def queue_bounce(body: QueueActionIn, request: Request) -> dict:
+    result = routing.bounce(body.node_id, body.provider, body.domain, body.tenant, body.reason)
+    audit.log_action("queue.bounce", body.provider or body.domain or body.tenant, body.model_dump(), ip=_ip(request))
+    return result
+
+
 # ---------- Настройки платформы (app_settings) ----------
 # Только известные ключи; секреты (появятся на этапе 7) отдаются замаскированными
 SETTINGS = {
@@ -399,6 +611,11 @@ SETTINGS = {
     "system_org_id": "Организация, от имени которой уходят служебные письма (коды, приглашения)",
     "system_from_email": "Адрес служебных писем, например no-reply@pochtar.org (домен подтверждён у этой организации)",
     "admin_email": "Почта для кода входа в админку (пусто — вход только по паролю)",
+    "autopause_ip_bounce_pct": "Автопауза IP у провайдера: доля отказов за час, %",
+    "autopause_ip_min_sent": "…если отправлено с IP этому провайдеру за час не меньше",
+    "autopause_org_bounce_pct": "Автопауза клиента: доля жёстких отказов за сутки, %",
+    "autopause_org_complaint_pct": "Автопауза клиента: доля жалоб за сутки, %",
+    "autopause_org_min_sent": "…если клиент отправил за сутки не меньше",
 }
 
 
