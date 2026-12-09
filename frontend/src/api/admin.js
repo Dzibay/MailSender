@@ -56,6 +56,8 @@ export const adminApi = {
 
   // выходы, правила маршрутизации, очереди KumoMTA
   exits: () => request('/api/admin/exits'),
+  addBlock: (body) => post('/api/admin/exits/blocks', body),
+  liftBlock: (id) => post(`/api/admin/exits/blocks/${id}/lift`, {}),
   saveRule: (id, payload) => post(id ? `/api/admin/routing/rules/${id}` : '/api/admin/routing/rules', payload),
   deleteRule: (id) => request(`/api/admin/routing/rules/${id}`, { method: 'DELETE' }),
   testExit: (exit, domainId, to) => post('/api/admin/exits/test', { exit, domain_id: domainId, to }),

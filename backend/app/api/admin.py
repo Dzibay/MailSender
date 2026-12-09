@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, EmailStr, Field
 
-from app import accounts, audit, credentials, domains, routing, sending, stats, suppressions, system_mail, webhooks
+from app import accounts, audit, credentials, domains, routing, sending, smart, stats, suppressions, system_mail, webhooks
 from app.alerts import raise_alert
 from app.auth import login as admin_login, login_2fa as admin_login_2fa, require_admin
 from app.db import pool
@@ -446,6 +446,15 @@ class QueueActionIn(BaseModel):
     reason: str = Field(default="", max_length=200)
 
 
+class BlockIn(BaseModel):
+    exit: str = Field(min_length=2, max_length=80)
+    provider: str = "*"
+    kind: str = Field(default="block", pattern="^(block|throttle)$")
+    max_per_hour: int | None = Field(default=None, ge=1, le=1_000_000)
+    hours: float = Field(default=6, gt=0, le=720)
+    reason: str = Field(default="", max_length=300)
+
+
 class ResumeIn(BaseModel):
     node_id: int
     id: str = Field(min_length=1, max_length=100)
@@ -537,6 +546,24 @@ def exits() -> dict:
     return routing.exits_overview()
 
 
+@protected.post("/exits/blocks")
+def block_create(body: BlockIn, request: Request) -> dict:
+    with pool.connection() as conn:
+        if body.exit not in routing.known_exits(conn):
+            raise DomainError("unknown_exit", 422)
+    block_id = smart.add_block(body.exit, body.provider, body.kind, body.hours, body.reason or "вручную",
+                               max_per_hour=body.max_per_hour, auto=False)
+    audit.log_action("exit.block", body.exit, body.model_dump(), ip=_ip(request))
+    return {"id": block_id}
+
+
+@protected.post("/exits/blocks/{block_id}/lift")
+def block_lift(block_id: int, request: Request) -> dict:
+    smart.lift_block(block_id)
+    audit.log_action("exit.unblock", f"block:{block_id}", ip=_ip(request))
+    return {"ok": True}
+
+
 @protected.post("/routing/rules")
 def rule_create(body: RuleIn, request: Request) -> dict:
     result = routing.save_rule(None, body.stream, body.provider, body.org_id, body.exits, body.enabled, body.note)
@@ -616,6 +643,15 @@ SETTINGS = {
     "autopause_org_bounce_pct": "Автопауза клиента: доля жёстких отказов за сутки, %",
     "autopause_org_complaint_pct": "Автопауза клиента: доля жалоб за сутки, %",
     "autopause_org_min_sent": "…если клиент отправил за сутки не меньше",
+    "smart_enabled": "Умная отправка: снимать выход у провайдера при блоках и тормозить при «слишком быстро» (1/0)",
+    "smart_block_hours": "…на сколько часов снимать выход при блоке",
+    "smart_block_min": "…сколько ответов «блок/спам» за 15 минут нужно для снятия",
+    "smart_throttle_min": "…сколько ответов «слишком быстро» за 15 минут нужно для тормоза",
+    "failover_exit": "Запасной выход (пул или ext-…), куда уходят письма после нескольких неудачных попыток",
+    "failover_attempts": "…после скольких временных отказов переводить письмо на запасной выход",
+    "warmup_auto": "Автопрогрев IP: раз в сутки поднимать потолки при хороших показателях (1/0)",
+    "warmup_growth_pct": "…на сколько процентов поднимать потолок за сутки",
+    "warmup_target_per_hour": "…потолок (писем в час), после которого IP считается прогретым",
 }
 
 

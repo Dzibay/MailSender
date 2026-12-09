@@ -3,7 +3,7 @@ import os
 import socket
 import threading
 
-from app import codes, routing, stats, webhooks
+from app import codes, routing, smart, stats, webhooks
 from app.alerts import send_pending
 from app.domains import check_all_due, check_dns
 from app.sending import inject_job
@@ -34,6 +34,9 @@ SCHEDULES = {
     "purge_old": (86400, stats.purge_old),
     "purge_codes": (86400, codes.purge_old),
     "check_ptr": (86400, routing.check_all_ptr),
+    "refresh_mx": (600, smart.refresh_mx),
+    "smart_analyze": (60, smart.analyze),
+    "warmup_step": (86400, smart.warmup_step),
 }
 
 

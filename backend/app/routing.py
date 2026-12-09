@@ -56,7 +56,9 @@ def provider_of(domain: str) -> str:
 def provider_case_sql(column: str) -> str:
     """CASE … для группировки по провайдеру в SQL."""
     parts = [f"WHEN {column} IN ({', '.join(repr(d) for d in ds)}) THEN '{p}'" for p, ds in PROVIDER_DOMAINS.items()]
-    return f"CASE {' '.join(parts)} ELSE 'other' END"
+    # корпоративная почта на Google / Яндекс / VK / Microsoft — по кэшу MX (этап 5)
+    return (f"CASE {' '.join(parts)} ELSE COALESCE((SELECT c.provider FROM mx_cache c WHERE c.domain = {column}), "
+            f"'other') END")
 
 
 # ---------- Конфигурация узла ----------
@@ -130,9 +132,26 @@ def build_node_config(conn, node: str) -> dict:
         if exits:
             routes.append({"stream": rule["stream"], "provider": rule["provider"], "org": rule["org_id"] or 0,
                            "exits": exits})
-    domain_providers = {d: p for p, ds in PROVIDER_DOMAINS.items() for d in ds}
+    from app import smart  # noqa: PLC0415 — smart импортирует routing
+    from app.settings_store import get_setting  # noqa: PLC0415
+
+    # блоки и тормоза умной отправки: выход × провайдер
+    blocks, throttles = smart.node_blocks(conn)
+    for exit_name, per in throttles.items():
+        cur = limits.setdefault(exit_name, {})
+        for prov, n in per.items():
+            cur[prov] = min(cur[prov], n) if cur.get(prov) else n
+    failover = get_setting("failover_exit", "spare").strip()
+    try:
+        attempts = max(int(get_setting("failover_attempts", "3")), 1)
+    except ValueError:
+        attempts = 3
+
+    domain_providers = {**smart.mx_domain_providers(conn),
+                        **{d: p for p, ds in PROVIDER_DOMAINS.items() for d in ds}}
     return {"sources": sources, "pools": pools, "externals": externals, "routes": routes, "limits": limits,
-            "domain_providers": domain_providers, "mx_providers": MX_SUFFIXES}
+            "domain_providers": domain_providers, "mx_providers": MX_SUFFIXES, "blocks": blocks,
+            "failover": failover if failover and usable(failover) else "", "failover_attempts": attempts}
 
 
 def _rules(conn, only_enabled: bool = False) -> list[dict]:
@@ -224,6 +243,8 @@ def exits_overview() -> dict:
         limits = conn.execute("SELECT ip_id, provider, max_per_hour FROM warmup_limits ORDER BY provider").fetchall()
         rules = _rules(conn)
         orgs = conn.execute("SELECT id, name FROM organizations ORDER BY name").fetchall()
+        from app import smart  # noqa: PLC0415
+        blocks = smart.active_blocks(conn)
     stat = {r["egress"]: r for r in counts}
     prov: dict[str, dict] = {}
     for r in by_provider:
@@ -251,7 +272,8 @@ def exits_overview() -> dict:
     for x in exits:
         s = stat.get(x["exit"]) or {}
         x.update(hour=s.get("hour", 0), day=s.get("day", 0), providers=prov.get(x["exit"], {}))
-    return {"exits": exits, "rules": rules, "rate": rate, "orgs": orgs, "providers": list(PROVIDERS)}
+    return {"exits": exits, "rules": rules, "rate": rate, "orgs": orgs, "providers": list(PROVIDERS),
+            "blocks": blocks}
 
 
 # ---------- Внешние маршруты ----------

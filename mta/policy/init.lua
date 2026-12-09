@@ -270,6 +270,27 @@ local function pick_weighted(exits)
   return exits[#exits].name
 end
 
+-- Провайдер получателя: по домену (gmail.com…) или по MX (корпоративная почта на Google/Яндекс/VK) — из backend
+local function provider_of(cfg, rcpt_domain)
+  return (cfg.domain_providers or {})[string.lower(rcpt_domain or '')] or 'other'
+end
+
+-- Умная отправка: выход снят у провайдера (блок по репутации) — backend присылает blocks[выход][провайдер]
+local function is_blocked(cfg, exit_name, provider)
+  local b = (cfg.blocks or {})[exit_name]
+  return b ~= nil and (b[provider] or b['*']) and true or false
+end
+
+local function not_blocked(cfg, exits, provider)
+  local out = {}
+  for _, e in ipairs(exits or {}) do
+    if not is_blocked(cfg, e.name, provider) then
+      table.insert(out, e)
+    end
+  end
+  return out
+end
+
 -- Правила уже отсортированы backend'ом (самые точные первыми) и содержат только рабочие выходы.
 -- Ни одно не подошло — письмо идёт в пул своего потока.
 local function choose_exit(stream, rcpt_domain, org_id, forced)
@@ -280,12 +301,12 @@ local function choose_exit(stream, rcpt_domain, org_id, forced)
   if forced and forced ~= '' and (cfg.pools or {})[forced] then
     return forced
   end
-  local provider = (cfg.domain_providers or {})[string.lower(rcpt_domain or '')] or 'other'
+  local provider = provider_of(cfg, rcpt_domain)
   local org = tonumber(org_id) or 0
   for _, r in ipairs(cfg.routes or {}) do
     if (r.stream == '*' or r.stream == stream) and (r.provider == '*' or r.provider == provider)
       and (r.org == 0 or r.org == org) then
-      local name = pick_weighted(r.exits or {})
+      local name = pick_weighted(not_blocked(cfg, r.exits, provider))
       if name then
         return name
       end
@@ -394,12 +415,27 @@ end
 
 kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
   local pool_name = tenant or 'transactional'
-  local ext = externals()[pool_name]
-  if string.sub(pool_name, 1, 4) == 'ext-' and not ext then
+  local ok, cfg = pcall(node_config)
+  if not ok then
+    cfg = {}
+  end
+  local exts = cfg.externals or {}
+  if string.sub(pool_name, 1, 4) == 'ext-' and not exts[pool_name] then
     pool_name = 'transactional'   -- внешний выход удалён — оставшиеся письма уходят с наших IP
   end
+  local provider = provider_of(cfg, domain)
+  -- весь выход снят у этого провайдера — сразу запасной
+  if is_blocked(cfg, pool_name, provider) and (cfg.failover or '') ~= '' then
+    pool_name = cfg.failover
+  end
+  local ext = exts[pool_name]
+  local egress_pool = pool_name
+  if not ext and next(cfg.blocks or {}) ~= nil then
+    -- есть блоки: пул «выход@провайдер» — из него get_egress_pool уберёт снятые IP
+    egress_pool = pool_name .. '@' .. provider
+  end
   local params = {
-    egress_pool = pool_name,
+    egress_pool = egress_pool,
     max_age = '3 days',
     retry_interval = '5 minutes',
     max_retry_interval = '4 hours',
@@ -413,9 +449,20 @@ kumo.on('get_queue_config', function(domain, tenant, campaign, routing_domain)
 end)
 
 kumo.on('get_egress_pool', function(name)
-  local entries = node_config().pools[name]
+  local cfg = node_config()
+  local base, provider = string.match(name, '^(.-)@(.+)$')
+  base = base or name
+  local entries = cfg.pools[base]
+  if provider then
+    entries = not_blocked(cfg, entries, provider)
+    local failover = cfg.failover or ''
+    if #entries == 0 and failover ~= '' and failover ~= base and string.sub(failover, 1, 4) ~= 'ext-' then
+      entries = not_blocked(cfg, cfg.pools[failover], provider)   -- все IP выхода сняты — запасной пул
+    end
+  end
   if not entries or #entries == 0 then
-    -- нет IP в пуле — письма ждут в очереди (лучше задержка, чем отправка с непрогретого IP)
+    -- нет IP в пуле — письма ждут в очереди (лучше задержка, чем отправка с непрогретого IP
+    -- или с IP, который провайдер сейчас блокирует)
     error('в пуле ' .. name .. ' нет IP для узла ' .. NODE)
   end
   return kumo.make_egress_pool { name = name, entries = entries }
@@ -463,17 +510,43 @@ kumo.on('get_egress_path_config', function(domain, egress_source, site_name)
         params.smtp_auth_plain_username = ext.username
         params.smtp_auth_plain_password = { key_data = ext.password }
       end
-    else
-      local lim = (cfg.limits or {})[egress_source]
-      if lim then
-        local rate = lim[mx_provider(cfg, site_name)] or lim.default
-        if rate then
-          params.max_message_rate = string.format('%d/h', rate)
+    end
+    -- потолки прогрева и тормоза умной отправки (писем в час)
+    local lim = (cfg.limits or {})[egress_source]
+    if lim then
+      local rate
+      if ext then
+        for _, v in pairs(lim) do   -- у релея MX не виден — берём самый строгий потолок
+          rate = rate and math.min(rate, v) or v
         end
+      else
+        rate = lim[mx_provider(cfg, site_name)] or lim.default
+      end
+      if rate then
+        params.max_message_rate = string.format('%d/h', rate)
       end
     end
   end
   params.refresh_strategy = 'Ttl'
   params.refresh_interval = '1 minute'
   return kumo.make_egress_path(params)
+end)
+
+-- ---------- Запасной выход ----------
+-- Письмо несколько раз подряд получило временный отказ — переводим его на запасной выход (настройка
+-- «failover_exit» в админке). Переход один раз: дальше письмо живёт по обычным повторам.
+kumo.on('requeue_message', function(msg)
+  local ok, cfg = pcall(node_config)
+  if not ok or (cfg.failover or '') == '' then
+    return
+  end
+  if msg:get_meta 'pch_failover' or msg:get_meta 'tenant' == cfg.failover then
+    return
+  end
+  if msg:num_attempts() < (cfg.failover_attempts or 3) then
+    return
+  end
+  msg:set_meta('pch_failover', msg:get_meta 'tenant' or '')
+  msg:set_meta('pch_exit', cfg.failover)
+  msg:set_meta('tenant', cfg.failover)
 end)

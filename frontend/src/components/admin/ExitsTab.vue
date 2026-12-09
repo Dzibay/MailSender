@@ -88,6 +88,22 @@ async function removeRule(rule) {
 async function toggleRule(rule) {
   if (await action.run(() => adminApi.saveRule(rule.id, { ...rule, enabled: !rule.enabled }))) data.run()
 }
+// ---------- блоки и тормоза (умная отправка) ----------
+const blocks = computed(() => data.data.value?.blocks || [])
+const blockForm = reactive({ exit: '', provider: '*', kind: 'block', max_per_hour: 100, hours: 6, reason: '' })
+const fmt = (d) => (d ? new Date(d).toLocaleString('ru-RU') : '—')
+async function addBlock() {
+  const body = { ...blockForm, hours: Number(blockForm.hours), max_per_hour: blockForm.kind === 'throttle' ? Number(blockForm.max_per_hour) : null }
+  if (await action.run(() => adminApi.addBlock(body))) {
+    notice.value = 'Сохранено. Узлы применят в течение минуты.'
+    blockForm.exit = ''
+    data.run()
+  }
+}
+async function liftBlock(b) {
+  if (await action.run(() => adminApi.liftBlock(b.id))) data.run()
+}
+
 const pct = (p) => {
   const sent = p.delivered + p.bounced
   return sent ? `${Math.round((p.bounced * 100) / sent)}%` : '—'
@@ -142,6 +158,36 @@ const pct = (p) => {
         <input v-model="test.to" type="email" placeholder="Тестовый ящик" required />
         <button class="btn" :disabled="action.loading.value">Отправить</button>
         <button type="button" class="link" @click="test.exit = ''">Отмена</button>
+      </form>
+
+      <h2>Блоки и тормоза</h2>
+      <p class="muted small">Ставятся сами: провайдер ответил «блок / спам / репутация» — выход снимается у этого провайдера
+        на несколько часов, письма идут через остальные IP или запасной выход; ответы «слишком быстро» — потолок писем в час.
+        Снимаются сами по сроку. Пороги — во вкладке «Настройки».</p>
+      <table v-if="blocks.length">
+        <tr><th>Выход</th><th>Провайдер</th><th>Что</th><th>Почему</th><th>До</th><th></th></tr>
+        <tr v-for="b in blocks" :key="b.id">
+          <td>{{ exitTitle(b.exit) }}<div class="muted small"><code>{{ b.exit }}</code></div></td>
+          <td>{{ PROVIDERS[b.provider] || b.provider }}</td>
+          <td><span class="badge" :class="b.kind === 'block' ? 'failed' : 'deferred'">{{ b.kind === 'block' ? 'снят' : `≤ ${b.max_per_hour}/ч` }}</span>
+            <div class="muted small">{{ b.auto ? 'автоматически' : 'вручную' }}</div></td>
+          <td class="small">{{ b.reason }}<div v-if="b.response" class="muted">{{ b.response }}</div></td>
+          <td>{{ fmt(b.until) }}</td>
+          <td><button class="link" @click="liftBlock(b)">Снять</button></td>
+        </tr>
+      </table>
+      <p v-else class="muted">Сейчас все выходы работают без ограничений.</p>
+      <form class="card row wrap" @submit.prevent="addBlock">
+        <select v-model="blockForm.exit" required>
+          <option value="">Выход</option>
+          <option v-for="x in exits" :key="x.exit" :value="x.exit">{{ x.title }} ({{ x.exit }})</option>
+        </select>
+        <select v-model="blockForm.provider"><option v-for="(l, k) in PROVIDERS" :key="k" :value="k">{{ l }}</option></select>
+        <select v-model="blockForm.kind"><option value="block">снять</option><option value="throttle">потолок</option></select>
+        <input v-if="blockForm.kind === 'throttle'" v-model.number="blockForm.max_per_hour" type="number" min="1" class="short" title="писем в час" />
+        <label class="inline">на <input v-model.number="blockForm.hours" type="number" min="0.1" step="0.5" class="short" /> ч</label>
+        <input v-model="blockForm.reason" placeholder="Причина" class="grow" />
+        <button class="btn ghost" :disabled="action.loading.value">Добавить</button>
       </form>
 
       <div class="row between">

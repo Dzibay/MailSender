@@ -429,3 +429,43 @@ INSERT INTO app_settings (key, value) VALUES
     ('autopause_ip_bounce_pct', '10'), ('autopause_ip_min_sent', '50'),
     ('autopause_org_bounce_pct', '5'), ('autopause_org_complaint_pct', '0.3'), ('autopause_org_min_sent', '200')
 ON CONFLICT (key) DO NOTHING;
+
+-- ========== Этап 5: умная отправка ==========
+
+-- Провайдер домена получателя по MX (корпоративная почта на Google Workspace, Яндекс 360, VK WorkSpace, M365)
+CREATE TABLE IF NOT EXISTS mx_cache (
+    domain     TEXT PRIMARY KEY,
+    provider   TEXT NOT NULL DEFAULT 'other',          -- google | mailru | yandex | outlook | other
+    mx         TEXT NOT NULL DEFAULT '',               -- главный MX
+    checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_mx_cache_provider ON mx_cache (provider) WHERE provider <> 'other';
+
+-- Блоки и тормоза выходов у провайдеров: ставит автоматика (по ответам серверов) или админ.
+-- block — выход не используется для провайдера; throttle — потолок писем в час.
+CREATE TABLE IF NOT EXISTS exit_blocks (
+    id           BIGSERIAL PRIMARY KEY,
+    exit         TEXT NOT NULL,                       -- ip-1-2-3-4 | ext-<имя>
+    provider     TEXT NOT NULL DEFAULT '*',           -- google | mailru | yandex | outlook | other | *
+    kind         TEXT NOT NULL DEFAULT 'block',       -- block | throttle
+    max_per_hour INT,                                 -- для throttle
+    reason       TEXT NOT NULL DEFAULT '',
+    response     TEXT NOT NULL DEFAULT '',            -- пример ответа сервера
+    auto         BOOLEAN NOT NULL DEFAULT TRUE,
+    until        TIMESTAMPTZ NOT NULL,
+    lifted_at    TIMESTAMPTZ,                         -- снят вручную раньше срока
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_exit_blocks_active ON exit_blocks (until) WHERE lifted_at IS NULL;
+
+INSERT INTO app_settings (key, value) VALUES
+    ('smart_enabled', '1'),             -- автоматика блоков/тормозов
+    ('smart_block_hours', '6'),         -- на сколько снимаем выход у провайдера при блоке
+    ('smart_block_min', '3'),           -- минимум ответов «блок» за 15 минут
+    ('smart_throttle_min', '10'),       -- минимум ответов «слишком быстро» (421/4.7.x) за 15 минут
+    ('failover_attempts', '3'),         -- после стольких временных отказов письмо уходит через запасной выход
+    ('failover_exit', 'spare'),         -- запасной выход
+    ('warmup_auto', '1'),               -- автоматический прогрев раз в сутки
+    ('warmup_growth_pct', '30'),        -- рост потолков при хороших показателях
+    ('warmup_target_per_hour', '1000')  -- все потолки IP выше — IP прогрет, статус «в работе»
+ON CONFLICT (key) DO NOTHING;
